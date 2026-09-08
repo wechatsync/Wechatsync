@@ -246,7 +246,7 @@ export class JuejinAdapter extends CodeAdapter {
             'x-secsdk-csrf-token': csrfToken,
           },
           body: JSON.stringify({
-            brief_content: '',
+            brief_content: this.buildBriefContent(article),
             category_id: '0',
             cover_image: coverImage,
             edit_type: 10,
@@ -296,6 +296,12 @@ export class JuejinAdapter extends CodeAdapter {
     }).catch((error) => this.createResult(false, {
       error: (error as Error).message,
     }))
+  }
+
+  private buildBriefContent(article: Article): string {
+    const summary = article.summary?.replace(/\s+/g, ' ').trim()
+    if (!summary) return ''
+    return summary.length > 100 ? summary.slice(0, 100) : summary
   }
 
   /**
