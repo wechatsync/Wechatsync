@@ -60,6 +60,7 @@
 | 掘金 | juejin | 技术社区 | ✅ |
 | CSDN | csdn | 技术社区 | ✅ |
 | 阿里云开发者社区 | aliyun | 技术社区 | ✅ 草稿同步 |
+| 少数派 | sspai | 科技媒体 | ✅ 草稿同步 |
 | 简书 | jianshu | 通用 | ✅ |
 | 头条号 | toutiao | 通用 | ✅ |
 | 抖音图文 | douyin | 主流自媒体 | ✅ 🆕 |
@@ -86,6 +87,8 @@
 | Typecho | typecho | 建站/CMS | ✅ |
 | Hexo | zip-download | 建站/CMS | ✅ 通过 Markdown 下载 |
 | Hugo | zip-download | 建站/CMS | ✅ 通过 Markdown 下载 |
+
+少数派同步需要先在浏览器登录少数派，文章会保存到草稿箱，确认内容后可在少数派编辑发布。正文图片支持 JPEG、PNG、GIF 和 WebP，单张不超过 5 MB；封面和标签需在少数派编辑器中设置。
 
 - [提交新平台请求](https://airtable.com/shrLSJMnTC2BlmP29)
 
