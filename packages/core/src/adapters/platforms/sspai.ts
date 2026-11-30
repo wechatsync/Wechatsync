@@ -164,18 +164,47 @@ export class SspaiAdapter extends CodeAdapter {
     return this.uploadImageFile(await response.blob(), token)
   }
 
+  private async convertWebpToSupported(file: Blob): Promise<Blob> {
+    if (typeof createImageBitmap !== 'function' || typeof OffscreenCanvas !== 'function') {
+      throw new Error('图片上传失败：少数派不支持 WebP 格式，且当前环境无法自动转换')
+    }
+    const bitmap = await createImageBitmap(file)
+    try {
+      const canvas = new OffscreenCanvas(bitmap.width, bitmap.height)
+      const ctx = canvas.getContext('2d')
+      if (!ctx) throw new Error('图片上传失败：无法创建画布转换 WebP 图片')
+      ctx.drawImage(bitmap, 0, 0)
+      const png = await canvas.convertToBlob({ type: 'image/png' })
+      if (png.size > 0 && png.size <= MAX_IMAGE_SIZE) return png
+      const jpeg = await canvas.convertToBlob({ type: 'image/jpeg', quality: 0.9 })
+      if (jpeg.size > 0 && jpeg.size <= MAX_IMAGE_SIZE) return jpeg
+      throw new Error('图片上传失败：WebP 转换后仍超过 5 MB 限制')
+    } finally {
+      bitmap.close()
+    }
+  }
+
   private async uploadImageFile(file: Blob, token: string, filename?: string): Promise<string> {
     const extensions: Record<string, string> = {
       'image/jpeg': 'jpg',
       'image/png': 'png',
       'image/gif': 'gif',
-      'image/webp': 'webp',
     }
-    const ext = extensions[file.type.toLowerCase().split(';')[0]]
-    if (!ext || !file.size || file.size > MAX_IMAGE_SIZE) {
+    let uploadBlob = file
+    let mime = uploadBlob.type.toLowerCase().split(';')[0]
+    let resolvedFilename = filename
+    if (mime === 'image/webp') {
+      uploadBlob = await this.convertWebpToSupported(uploadBlob)
+      mime = uploadBlob.type.toLowerCase().split(';')[0]
+      if (resolvedFilename && /\.webp$/i.test(resolvedFilename)) {
+        resolvedFilename = resolvedFilename.replace(/\.webp$/i, `.${extensions[mime] || 'png'}`)
+      }
+    }
+    const ext = extensions[mime]
+    if (!ext || !uploadBlob.size || uploadBlob.size > MAX_IMAGE_SIZE) {
       throw new Error('图片上传失败：仅支持不超过 5 MB 的 JPEG、PNG、GIF 或 WebP 图片')
     }
-    const safeName = filename?.split(/[\\/]/).pop()?.replace(/[^a-zA-Z0-9._-]/g, '_')
+    const safeName = resolvedFilename?.split(/[\\/]/).pop()?.replace(/[^a-zA-Z0-9._-]/g, '_')
     const name = safeName || `wechatsync-${Date.now()}-${Math.random().toString(36).slice(2)}.${ext}`
     const query = new URLSearchParams({ cname: name })
     const credential = await this.request<UploadCredential>(`/matrix/editor/attachment/upload/token/get?${query}`, token)
@@ -183,7 +212,7 @@ export class SspaiAdapter extends CodeAdapter {
       throw new Error('图片上传失败：少数派未返回有效上传凭据')
     }
     const form = new FormData()
-    form.append('file', file, name)
+    form.append('file', uploadBlob, name)
     form.append('token', credential.token)
     form.append('key', credential.key)
     let response: Response
