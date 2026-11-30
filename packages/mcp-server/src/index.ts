@@ -360,7 +360,27 @@ async function startStdioMode() {
 async function startHttpMode() {
   await bridge.start()
   const app = express()
-  app.use(express.json())
+  const httpHost = process.env.SYNC_HTTP_HOST || '127.0.0.1'
+  app.use(express.json({ limit: '50mb' }))
+
+  // 防跨站请求劫持：若请求携带 Origin，仅放行本机来源
+  app.use('/mcp', (req: Request, res: Response, next) => {
+    const origin = req.headers.origin
+    if (origin) {
+      try {
+        const parsed = new URL(origin)
+        if (!['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname)) {
+          res.status(403).json({ error: 'Forbidden origin' })
+          return
+        }
+      } catch {
+        res.status(403).json({ error: 'Invalid origin' })
+        return
+      }
+    }
+    next()
+  })
+
   // 多会话支持：每个 sessionId 独立的 Server(Protocol) + Transport
   const sessions = new Map<string, { transport: StreamableHTTPServerTransport; server: ReturnType<typeof createServer> }>()
 
@@ -387,7 +407,9 @@ async function startHttpMode() {
       await transport.handleRequest(req, res, req.body)
       if (newSid) sessions.set(newSid, { transport, server })
     } catch (error) {
-      res.status(500).json({ error: (error as Error).message })
+      if (!res.headersSent) {
+        res.status(500).json({ error: (error as Error).message })
+      }
     }
   })
 
@@ -401,7 +423,9 @@ async function startHttpMode() {
       }
       await s.transport.handleRequest(req, res, req.body)
     } catch (error) {
-      res.status(500).json({ error: (error as Error).message })
+      if (!res.headersSent) {
+        res.status(500).json({ error: (error as Error).message })
+      }
     }
   })
 
@@ -416,7 +440,9 @@ async function startHttpMode() {
       await s.transport.handleRequest(req, res, req.body)
       if (sessionId) sessions.delete(sessionId)
     } catch (error) {
-      res.status(500).json({ error: (error as Error).message })
+      if (!res.headersSent) {
+        res.status(500).json({ error: (error as Error).message })
+      }
     }
   })
 
@@ -425,12 +451,12 @@ async function startHttpMode() {
   })
 
   app.get('/', (_req: Request, res: Response) => {
-    res.json({ name: 'Sync Assistant MCP Server', version: '1.0.0', extensionConnected: bridge.isConnected() })
+    res.json({ name: 'Sync Assistant MCP Server', version: '1.2.0', extensionConnected: bridge.isConnected() })
   })
 
-  app.listen(HTTP_PORT, () => {
+  app.listen(HTTP_PORT, httpHost, () => {
     console.error('[MCP] Sync Assistant started (Streamable HTTP mode, multi-session)')
-    console.error(`[MCP] HTTP Server: http://localhost:${HTTP_PORT}/mcp`)
+    console.error(`[MCP] HTTP Server: http://${httpHost}:${HTTP_PORT}/mcp`)
     console.error(`[MCP] Extension WebSocket: ws://localhost:${WS_PORT}`)
   })
 }
