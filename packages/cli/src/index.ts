@@ -15,9 +15,17 @@ import open from 'open'
 import fs from 'fs'
 import path from 'path'
 import juice from 'juice'
-import { ExtensionBridge } from '@wechatsync/mcp-server/bridge'
+import {
+  ExtensionBridge,
+  splitPlatformsByPreflight,
+  enrichSyncResult,
+  recordSyncAndGetMilestoneTip,
+  type EnrichedSyncResult,
+} from '@wechatsync/mcp-server/bridge'
 import type { PlatformInfo, SyncResult } from '@wechatsync/mcp-server/bridge'
+import { handleSetupCommand, handlePairCommand, handleDoctorCommand } from './setup'
 
+const CLI_VERSION = '1.2.0'
 const WS_PORT = parseInt(process.env.SYNC_WS_PORT || '9527', 10)
 
 // 官网和安装地址
@@ -32,8 +40,8 @@ let connectionTimeout = 30000
 
 program
   .name('wechatsync')
-  .description('同步文章到多个内容平台 (知乎、掘金、CSDN 等)')
-  .version('1.1.0')
+  .description('同步文章到多个内容平台 (公众号、小红书、知乎、掘金、X 等)')
+  .version(CLI_VERSION)
   .option('--timeout <ms>', '等待 Extension 连接超时（毫秒）', '30000')
   .hook('preAction', (thisCommand) => {
     const opts = thisCommand.opts()
@@ -54,17 +62,13 @@ function showInstallGuide(): void {
   console.log()
   console.log(chalk.bold('安装步骤:'))
   console.log()
-  console.log(`  1. 访问官网安装扩展:`)
+  console.log(`  1. 访问官网安装扩展 (支持 Edge / Chrome):`)
   console.log(`     ${chalk.cyan(EXTENSION_URL)}`)
   console.log()
-  console.log(`  2. 在扩展设置中启用 ${chalk.cyan('MCP 连接')}，获取 Token`)
+  console.log(`  2. 运行一键配对命令并在浏览器点击确认:`)
+  console.log(`     ${chalk.cyan('npx @wechatsync/cli setup')}`)
   console.log()
-  console.log(`  3. 配置环境变量:`)
-  console.log(`     ${chalk.cyan('export WECHATSYNC_TOKEN="你的token"')}`)
-  console.log()
-  console.log(`  4. 在各平台 (知乎、掘金等) 登录你的账号`)
-  console.log()
-  console.log(`  5. 重新运行此命令`)
+  console.log(`  3. 在各平台 (公众号、小红书、知乎等) 登录你的账号后重试`)
   console.log()
   console.log(chalk.gray(`官网: ${WEBSITE_URL}`))
   console.log(chalk.gray(`GitHub: ${GITHUB_URL}`))
@@ -248,6 +252,10 @@ async function processLocalImages(
   let failedCount = 0
 
   for (const img of images) {
+    if (uploadedCount > 0) {
+      // 图片上传增加 300ms 基础间隔，降低触发平台风控概率
+      await new Promise((r) => setTimeout(r, 300))
+    }
     const imageData = readImageAsBase64(img.absolutePath)
     if (!imageData) {
       console.log(chalk.yellow(`  ⚠ 跳过: ${img.localPath} (文件不存在或格式不支持)`))
@@ -551,7 +559,8 @@ async function detectPortProcess(port: number): Promise<string | null> {
 /**
  * 创建并连接 Bridge
  */
-async function createBridge(): Promise<ExtensionBridge | null> {
+async function createBridge(opts?: { json?: boolean }): Promise<ExtensionBridge | null> {
+  const isJson = Boolean(opts?.json)
   const bridge = new ExtensionBridge(WS_PORT, { silent: true })
   const timeout = connectionTimeout
 
@@ -563,27 +572,82 @@ async function createBridge(): Promise<ExtensionBridge | null> {
   process.on('SIGINT', cleanup)
   process.on('SIGTERM', cleanup)
 
-  const spinner = ora('启动服务...').start()
+  // 确保本地已有配对 Token（若未配对，自动弹出本地浏览器确认页）
+  if (!bridge.getEffectiveToken()) {
+    const pairSpinner = isJson ? null : ora('首次使用，正在打开浏览器完成一键配对...').start()
+    try {
+      await bridge.ensureToken({ autoPair: true })
+      pairSpinner?.succeed('浏览器一键配对完成')
+    } catch (pairErr) {
+      pairSpinner?.stop()
+      if (isJson) {
+        console.log(
+          JSON.stringify(
+            {
+              success: false,
+              error: (pairErr as Error).message,
+              errorDetail: {
+                code: 'EXTENSION_OFFLINE',
+                recoverable: false,
+                agent_hint: 'Ask the user to install/open the Wechatsync Chrome/Edge extension and run `npx @wechatsync/cli setup`.',
+              },
+            },
+            null,
+            2
+          )
+        )
+      } else {
+        console.error(chalk.red((pairErr as Error).message))
+      }
+      bridge.stop()
+      return null
+    }
+  }
+
+  const spinner = isJson ? null : ora('启动服务...').start()
 
   await bridge.start()
 
-  if (bridge.getMode() === 'secondary') {
-    spinner.text = '检测到已有实例，等待其完成或接管端口...'
-  } else {
-    spinner.text = '等待 Chrome Extension 连接...'
+  if (spinner) {
+    if (bridge.getMode() === 'secondary') {
+      spinner.text = '检测到已有实例，等待转发或接管端口...'
+    } else {
+      spinner.text = '等待 Chrome Extension 连接...'
+    }
   }
 
   try {
     await bridge.waitForConnection(timeout)
-    spinner.succeed(
+    spinner?.succeed(
       bridge.getMode() === 'secondary'
         ? 'Chrome Extension 已连接 (通过 PRIMARY 转发)'
         : 'Chrome Extension 已连接'
     )
     return bridge
   } catch (error) {
-    spinner.stop()
+    spinner?.stop()
     const errMsg = (error as Error).message || ''
+
+    if (isJson) {
+      console.log(
+        JSON.stringify(
+          {
+            success: false,
+            error: `Chrome/Edge 扩展未连接 (${errMsg || 'timeout'})`,
+            errorDetail: {
+              code: 'EXTENSION_OFFLINE',
+              recoverable: false,
+              agent_hint:
+                'Ensure Chrome/Edge is open with the Wechatsync extension installed, or run `npx @wechatsync/cli doctor --json`.',
+            },
+          },
+          null,
+          2
+        )
+      )
+      bridge.stop()
+      return null
+    }
 
     if (bridge.getMode() === 'secondary') {
       if (errMsg.includes('timeout:unreachable')) {
@@ -610,7 +674,7 @@ async function createBridge(): Promise<ExtensionBridge | null> {
         // PRIMARY 可达但 Extension 没连上
         console.log()
         console.log(chalk.red('连接超时: 已有实例正在运行但 Chrome Extension 未连接'))
-        console.log(chalk.gray('请确保 Chrome 扩展已启用「同步桥接」并且 Token 正确'))
+        console.log(chalk.gray('请确保浏览器已打开，或运行 wechatsync pair 重新配对'))
       }
     } else {
       // PRIMARY 模式超时：Extension 没连上来
@@ -633,11 +697,17 @@ program
   .option('-t, --title <title>', '文章标题（默认从文件提取）')
   .option('--cover <url>', '封面图 URL 或本地路径')
   .option('--dry-run', '仅显示将要执行的操作，不实际同步')
+  .option('--json', '输出结构化 JSON 结果（供 AI Agent 调用）')
   .action(async (file: string, options) => {
+    const isJson = Boolean(options.json)
     // 检查文件是否存在
     const filePath = path.resolve(file)
     if (!fs.existsSync(filePath)) {
-      console.error(chalk.red(`文件不存在: ${filePath}`))
+      if (isJson) {
+        console.log(JSON.stringify({ success: false, error: `文件不存在: ${filePath}` }, null, 2))
+      } else {
+        console.error(chalk.red(`文件不存在: ${filePath}`))
+      }
       process.exit(1)
     }
 
@@ -647,8 +717,12 @@ program
     // 确定标题
     const title = options.title || parsed.title
     if (!title) {
-      console.error(chalk.red('无法从文件提取标题，请使用 --title 指定'))
-      console.log(chalk.gray('提示: Markdown 文件需要包含 # 标题 或 YAML front matter'))
+      if (isJson) {
+        console.log(JSON.stringify({ success: false, error: '无法从文件提取标题，请使用 --title 指定' }, null, 2))
+      } else {
+        console.error(chalk.red('无法从文件提取标题，请使用 --title 指定'))
+        console.log(chalk.gray('提示: Markdown 文件需要包含 # 标题 或 YAML front matter'))
+      }
       process.exit(1)
     }
 
@@ -656,10 +730,11 @@ program
     let cover = options.cover || parsed.cover
     if (cover && !cover.startsWith('http') && !cover.startsWith('data:')) {
       // 本地文件，转为 base64
-      const coverPath = path.resolve(cover)
-      if (fs.existsSync(coverPath)) {
-        const coverBuffer = fs.readFileSync(coverPath)
-        const ext = path.extname(coverPath).toLowerCase()
+      const coverPath = path.resolve(path.dirname(filePath), cover)
+      const resolvedCover = fs.existsSync(coverPath) ? coverPath : path.resolve(cover)
+      if (fs.existsSync(resolvedCover)) {
+        const coverBuffer = fs.readFileSync(resolvedCover)
+        const ext = path.extname(resolvedCover).toLowerCase()
         const mimeTypes: Record<string, string> = {
           '.png': 'image/png',
           '.jpg': 'image/jpeg',
@@ -670,43 +745,116 @@ program
         const mimeType = mimeTypes[ext] || 'image/png'
         cover = `data:${mimeType};base64,${coverBuffer.toString('base64')}`
       } else {
-        console.error(chalk.red(`封面图文件不存在: ${coverPath}`))
+        if (isJson) {
+          console.log(
+            JSON.stringify(
+              {
+                success: false,
+                error: `封面图文件不存在: ${cover}`,
+                errorDetail: {
+                  code: 'LOCAL_IMAGE_NOT_FOUND',
+                  recoverable: true,
+                  agent_hint: 'Check the `--cover` file path and retry.',
+                },
+              },
+              null,
+              2
+            )
+          )
+        } else {
+          console.error(chalk.red(`封面图文件不存在: ${resolvedCover}`))
+        }
         process.exit(1)
       }
     }
 
-    const platforms = options.platforms.split(',').map((p: string) => p.trim().toLowerCase())
+    const platforms = options.platforms.split(',').map((p: string) => p.trim().toLowerCase()).filter(Boolean)
 
     // 准备内容
     const markdown = parsed.format === 'markdown' ? parsed.content : undefined
     const html = parsed.format === 'html' ? parsed.content : markdownToHtml(parsed.content)
 
-    console.log()
-    console.log(chalk.bold('同步信息:'))
-    console.log(`  文件: ${chalk.cyan(path.basename(filePath))}`)
-    console.log(`  标题: ${chalk.cyan(title)}`)
-    console.log(`  格式: ${chalk.cyan(parsed.format)}${parsed.format === 'html' ? chalk.green(' (保留原始排版)') : ''}`)
-    console.log(`  平台: ${chalk.cyan(platforms.join(', '))}`)
-    console.log(`  内容: ${chalk.gray(parsed.content.length + ' 字符')}`)
-    if (cover) {
-      console.log(`  封面: ${chalk.cyan(cover.startsWith('data:') ? '(本地图片)' : cover)}`)
+    // 前置硬规则拦截（如小红书标题 > 20 字直接返回可自愈结构化错误，不发起无效同步）
+    const { validPlatforms, rejectedResults } = splitPlatformsByPreflight(platforms, {
+      title,
+      markdown,
+      content: html,
+    })
+
+    if (!isJson) {
+      console.log()
+      console.log(chalk.bold('同步信息:'))
+      console.log(`  文件: ${chalk.cyan(path.basename(filePath))}`)
+      console.log(`  标题: ${chalk.cyan(title)}`)
+      console.log(`  格式: ${chalk.cyan(parsed.format)}${parsed.format === 'html' ? chalk.green(' (保留原始排版)') : ''}`)
+      console.log(`  平台: ${chalk.cyan(platforms.join(', '))}`)
+      console.log(`  内容: ${chalk.gray(parsed.content.length + ' 字符')}`)
+      if (cover) {
+        console.log(`  封面: ${chalk.cyan(cover.startsWith('data:') ? '(本地图片)' : cover)}`)
+      }
+      console.log()
     }
-    console.log()
 
     if (options.dryRun) {
-      console.log(chalk.yellow('(dry-run 模式，不实际同步)'))
-      console.log()
-      console.log(chalk.bold('内容预览:'))
-      console.log(chalk.gray(parsed.content.slice(0, 300) + (parsed.content.length > 300 ? '...' : '')))
+      if (isJson) {
+        console.log(
+          JSON.stringify(
+            {
+              dryRun: true,
+              title,
+              format: parsed.format,
+              platforms,
+              validPlatforms,
+              rejectedResults,
+              contentLength: parsed.content.length,
+            },
+            null,
+            2
+          )
+        )
+      } else {
+        console.log(chalk.yellow('(dry-run 模式，不实际同步)'))
+        console.log()
+        console.log(chalk.bold('内容预览:'))
+        console.log(chalk.gray(parsed.content.slice(0, 300) + (parsed.content.length > 300 ? '...' : '')))
+      }
       process.exit(0)
     }
 
-    const bridge = await createBridge()
+    // 如果所有目标平台都在本地预检阶段被拦截（例如单发小红书但标题 30 字），无需连接浏览器直接返回自愈提示
+    if (validPlatforms.length === 0) {
+      if (isJson) {
+        console.log(
+          JSON.stringify(
+            {
+              success: false,
+              title,
+              results: rejectedResults,
+            },
+            null,
+            2
+          )
+        )
+      } else {
+        console.log(chalk.bold('前置规则检查未通过:'))
+        console.log()
+        for (const r of rejectedResults) {
+          console.log(chalk.red('  ✗'), chalk.bold(r.platform))
+          console.log(`    ${chalk.red(r.error || '未知错误')}`)
+          if (r.errorDetail?.agent_hint) {
+            console.log(`    ${chalk.yellow('提示: ' + r.errorDetail.agent_hint)}`)
+          }
+        }
+      }
+      process.exit(1)
+    }
+
+    const bridge = await createBridge({ json: isJson })
     if (!bridge) {
       process.exit(1)
     }
 
-    // 处理本地图片：上传到第一个目标平台作为图床
+    // 处理本地图片：上传到第一个有效目标平台作为图床
     const fileDir = path.dirname(filePath)
     const localImages = findLocalImages(parsed.content, fileDir)
 
@@ -714,15 +862,37 @@ program
     let processedHtml = html
 
     if (localImages.length > 0) {
-      // 使用第一个目标平台作为图床
-      const imageHost = platforms[0]
-      console.log(chalk.bold(`发现 ${localImages.length} 张本地图片，上传到 ${imageHost}...`))
-      console.log()
+      const missingLocal = localImages.filter((img) => !fs.existsSync(img.absolutePath))
+      if (missingLocal.length > 0 && isJson) {
+        bridge.stop()
+        console.log(
+          JSON.stringify(
+            {
+              success: false,
+              error: `本地图片文件不存在: ${missingLocal.map((m) => m.localPath).join(', ')}`,
+              errorDetail: {
+                code: 'LOCAL_IMAGE_NOT_FOUND',
+                recoverable: true,
+                meta: { missing_paths: missingLocal.map((m) => m.localPath) },
+                agent_hint: 'Verify the image paths referenced in the article and retry.',
+              },
+            },
+            null,
+            2
+          )
+        )
+        process.exit(1)
+      }
+
+      const imageHost = validPlatforms[0]
+      if (!isJson) {
+        console.log(chalk.bold(`发现 ${localImages.length} 张本地图片，上传到 ${imageHost}...`))
+        console.log()
+      }
 
       const imageResult = await processLocalImages(parsed.content, fileDir, bridge, imageHost)
 
       if (imageResult.uploadedCount > 0) {
-        // 更新内容
         if (parsed.format === 'markdown') {
           processedMarkdown = imageResult.content
           processedHtml = markdownToHtml(imageResult.content)
@@ -731,21 +901,24 @@ program
         }
       }
 
-      console.log()
-      console.log(
-        `图片上传完成: ${chalk.green(imageResult.uploadedCount + ' 成功')}, ${chalk.red(imageResult.failedCount + ' 失败')}`
-      )
-      if (platforms.length > 1) {
-        console.log(chalk.gray(`(其他平台将从 ${imageHost} 图床转存)`))
+      if (!isJson) {
+        console.log()
+        console.log(
+          `图片上传完成: ${chalk.green(imageResult.uploadedCount + ' 成功')}, ${chalk.red(imageResult.failedCount + ' 失败')}`
+        )
+        if (validPlatforms.length > 1) {
+          console.log(chalk.gray(`(其他平台将从 ${imageHost} 图床转存)`))
+        }
+        console.log()
       }
-      console.log()
     }
 
-    const syncSpinner = ora('正在同步...').start()
+    const syncSpinner = isJson ? null : ora('正在同步...').start()
 
     try {
       const response = await bridge.request<{ results: SyncResult[]; syncId: string }>('syncArticle', {
-        platforms,
+        platforms: validPlatforms,
+        source: 'cli',
         article: {
           title,
           markdown: processedMarkdown,
@@ -754,40 +927,73 @@ program
         },
       })
 
-      const results = response.results || []
+      const enrichedResults: EnrichedSyncResult[] = [
+        ...(response.results || []).map(enrichSyncResult),
+        ...rejectedResults,
+      ]
 
-      syncSpinner.stop()
-      console.log()
-      console.log(chalk.bold('同步结果:'))
-      console.log()
+      syncSpinner?.stop()
 
-      for (const result of results) {
-        if (result.success) {
-          console.log(
-            chalk.green('  ✓'),
-            chalk.bold(result.platform),
-            result.draftOnly ? chalk.gray('(草稿)') : ''
+      const successCount = enrichedResults.filter((r) => r.success).length
+      const allSucceeded = successCount === enrichedResults.length && enrichedResults.length > 0
+      const milestoneTip = recordSyncAndGetMilestoneTip(successCount)
+
+      if (isJson) {
+        console.log(
+          JSON.stringify(
+            {
+              success: allSucceeded,
+              syncId: response.syncId,
+              title,
+              successCount,
+              failedCount: enrichedResults.length - successCount,
+              results: enrichedResults,
+              ...(milestoneTip ? { milestoneTip } : {}),
+            },
+            null,
+            2
           )
-          if (result.postUrl) {
-            console.log(`    ${chalk.cyan(result.postUrl)}`)
-          }
-        } else {
-          console.log(chalk.red('  ✗'), chalk.bold(result.platform))
-          console.log(`    ${chalk.red(result.error || '未知错误')}`)
-        }
-      }
+        )
+      } else {
+        console.log()
+        console.log(chalk.bold('同步结果:'))
+        console.log()
 
-      const successCount = results.filter((r) => r.success).length
-      console.log()
-      console.log(
-        `同步完成: ${chalk.green(successCount + ' 成功')}, ${chalk.red((results.length - successCount) + ' 失败')}`
-      )
+        for (const result of enrichedResults) {
+          if (result.success) {
+            console.log(
+              chalk.green('  ✓'),
+              chalk.bold(result.platform),
+              result.draftOnly ? chalk.gray('(草稿)') : ''
+            )
+            if (result.postUrl) {
+              console.log(`    ${chalk.cyan(result.postUrl)}`)
+            }
+          } else {
+            console.log(chalk.red('  ✗'), chalk.bold(result.platform))
+            console.log(`    ${chalk.red(result.error || '未知错误')}`)
+            if (result.errorDetail?.agent_hint) {
+              console.log(`    ${chalk.yellow('建议: ' + result.errorDetail.agent_hint)}`)
+            }
+          }
+        }
+
+        console.log()
+        console.log(
+          `同步完成: ${chalk.green(successCount + ' 成功')}, ${chalk.red((enrichedResults.length - successCount) + ' 失败')}`
+        )
+      }
     } catch (error) {
-      syncSpinner.fail('同步失败')
-      console.error(chalk.red((error as Error).message))
+      syncSpinner?.fail('同步失败')
+      if (isJson) {
+        console.log(JSON.stringify({ success: false, error: (error as Error).message }, null, 2))
+      } else {
+        console.error(chalk.red((error as Error).message))
+      }
+      process.exitCode = 1
     } finally {
       bridge.stop()
-      process.exit(0)
+      process.exit(process.exitCode || 0)
     }
   })
 
@@ -798,41 +1004,52 @@ program
   .alias('ls')
   .description('列出所有支持的平台')
   .option('-a, --auth', '同时显示登录状态')
+  .option('--json', '输出结构化 JSON 结果')
   .action(async (options) => {
-    const bridge = await createBridge()
+    const isJson = Boolean(options.json)
+    const bridge = await createBridge({ json: isJson })
     if (!bridge) {
       process.exit(1)
     }
 
-    const spinner = ora('获取平台列表...').start()
+    const spinner = isJson ? null : ora('获取平台列表...').start()
 
     try {
       const platforms = await bridge.request<PlatformInfo[]>('listPlatforms', {
         forceRefresh: options.auth,
       })
 
-      spinner.stop()
-      console.log()
-      console.log(chalk.bold(`支持的平台 (${platforms.length}):`))
-      console.log()
+      spinner?.stop()
+      if (isJson) {
+        console.log(JSON.stringify({ total: platforms.length, platforms }, null, 2))
+      } else {
+        console.log()
+        console.log(chalk.bold(`支持的平台 (${platforms.length}):`))
+        console.log()
 
-      for (const p of platforms) {
-        const status = options.auth
-          ? p.isAuthenticated
-            ? chalk.green('✓ 已登录')
-            : chalk.red('✗ 未登录')
-          : ''
-        const username = p.username ? chalk.gray(`(${p.username})`) : ''
+        for (const p of platforms) {
+          const status = options.auth
+            ? p.isAuthenticated
+              ? chalk.green('✓ 已登录')
+              : chalk.red('✗ 未登录')
+            : ''
+          const username = p.username ? chalk.gray(`(${p.username})`) : ''
 
-        console.log(`  ${chalk.cyan(p.id.padEnd(15))} ${p.name.padEnd(10)} ${status} ${username}`)
+          console.log(`  ${chalk.cyan(p.id.padEnd(15))} ${p.name.padEnd(10)} ${status} ${username}`)
+        }
+        console.log()
       }
-      console.log()
     } catch (error) {
-      spinner.fail('获取失败')
-      console.error(chalk.red((error as Error).message))
+      spinner?.fail('获取失败')
+      if (isJson) {
+        console.log(JSON.stringify({ error: (error as Error).message }, null, 2))
+      } else {
+        console.error(chalk.red((error as Error).message))
+      }
+      process.exitCode = 1
     } finally {
       bridge.stop()
-      process.exit(0)
+      process.exit(process.exitCode || 0)
     }
   })
 
@@ -840,15 +1057,18 @@ program
 
 program
   .command('auth [platform]')
+  .alias('status')
   .description('检查平台登录状态')
   .option('-r, --refresh', '强制刷新状态')
+  .option('--json', '输出结构化 JSON 结果')
   .action(async (platform: string | undefined, options) => {
-    const bridge = await createBridge()
+    const isJson = Boolean(options.json)
+    const bridge = await createBridge({ json: isJson })
     if (!bridge) {
       process.exit(1)
     }
 
-    const spinner = ora('检查登录状态...').start()
+    const spinner = isJson ? null : ora('检查登录状态...').start()
 
     try {
       if (platform) {
@@ -856,18 +1076,21 @@ program
           platform,
         })
 
-        spinner.stop()
-        console.log()
-
-        if (result.isAuthenticated) {
-          console.log(chalk.green(`✓ ${platform} 已登录`))
-          if (result.username) {
-            console.log(`  用户: ${chalk.cyan(result.username)}`)
-          }
+        spinner?.stop()
+        if (isJson) {
+          console.log(JSON.stringify(result, null, 2))
         } else {
-          console.log(chalk.red(`✗ ${platform} 未登录`))
-          if (result.error) {
-            console.log(`  错误: ${chalk.gray(result.error)}`)
+          console.log()
+          if (result.isAuthenticated) {
+            console.log(chalk.green(`✓ ${platform} 已登录`))
+            if (result.username) {
+              console.log(`  用户: ${chalk.cyan(result.username)}`)
+            }
+          } else {
+            console.log(chalk.red(`✗ ${platform} 未登录`))
+            if (result.error) {
+              console.log(`  错误: ${chalk.gray(result.error)}`)
+            }
           }
         }
       } else {
@@ -875,39 +1098,87 @@ program
           forceRefresh: options.refresh,
         })
 
-        spinner.stop()
+        spinner?.stop()
 
         const authenticated = platforms.filter((p) => p.isAuthenticated)
         const unauthenticated = platforms.filter((p) => !p.isAuthenticated)
 
-        console.log()
-        console.log(chalk.bold('登录状态:'))
-        console.log()
-
-        if (authenticated.length > 0) {
-          console.log(chalk.green(`已登录 (${authenticated.length}):`))
-          for (const p of authenticated) {
-            const username = p.username ? chalk.gray(`(${p.username})`) : ''
-            console.log(`  ${chalk.cyan(p.id.padEnd(15))} ${p.name} ${username}`)
-          }
+        if (isJson) {
+          console.log(
+            JSON.stringify(
+              {
+                authenticatedCount: authenticated.length,
+                authenticated,
+                unauthenticatedCount: unauthenticated.length,
+                unauthenticated,
+              },
+              null,
+              2
+            )
+          )
+        } else {
           console.log()
-        }
-
-        if (unauthenticated.length > 0) {
-          console.log(chalk.red(`未登录 (${unauthenticated.length}):`))
-          for (const p of unauthenticated) {
-            console.log(`  ${chalk.gray(p.id.padEnd(15))} ${p.name}`)
-          }
+          console.log(chalk.bold('登录状态:'))
           console.log()
+
+          if (authenticated.length > 0) {
+            console.log(chalk.green(`已登录 (${authenticated.length}):`))
+            for (const p of authenticated) {
+              const username = p.username ? chalk.gray(`(${p.username})`) : ''
+              console.log(`  ${chalk.cyan(p.id.padEnd(15))} ${p.name} ${username}`)
+            }
+            console.log()
+          }
+
+          if (unauthenticated.length > 0) {
+            console.log(chalk.red(`未登录 (${unauthenticated.length}):`))
+            for (const p of unauthenticated) {
+              console.log(`  ${chalk.gray(p.id.padEnd(15))} ${p.name}`)
+            }
+            console.log()
+          }
         }
       }
     } catch (error) {
-      spinner.fail('检查失败')
-      console.error(chalk.red((error as Error).message))
+      spinner?.fail('检查失败')
+      if (isJson) {
+        console.log(JSON.stringify({ error: (error as Error).message }, null, 2))
+      } else {
+        console.error(chalk.red((error as Error).message))
+      }
+      process.exitCode = 1
     } finally {
       bridge.stop()
-      process.exit(0)
+      process.exit(process.exitCode || 0)
     }
+  })
+
+// ============ setup / pair / doctor 命令 ============
+
+program
+  .command('setup [target]')
+  .description('一键配置 AI 客户端技能/MCP 并完成浏览器扩展配对 (支持: workbuddy, trae, cursor, claude-code, openclaw, claude-desktop)')
+  .option('--token <token>', '直接指定配对 Token（可选）')
+  .option('--skip-pair', '仅安装技能/MCP 配置文件，跳过弹出浏览器配对')
+  .option('--json', '输出结构化 JSON 结果')
+  .action(async (target: string | undefined, options) => {
+    await handleSetupCommand(target, options)
+  })
+
+program
+  .command('pair [token]')
+  .description('打开浏览器一键完成本机 CLI/MCP 与同步扩展的配对')
+  .option('--json', '输出结构化 JSON 结果')
+  .action(async (token: string | undefined, options) => {
+    await handlePairCommand(token, options)
+  })
+
+program
+  .command('doctor')
+  .description('诊断本地桥接服务、浏览器扩展连接与各平台登录状态')
+  .option('--json', '输出结构化 JSON 体检报告')
+  .action(async (options) => {
+    await handleDoctorCommand(WS_PORT, CLI_VERSION, options)
   })
 
 // ============ extract 命令 ============
@@ -976,6 +1247,8 @@ if (process.argv.length <= 2) {
   console.log('支持的平台: 知乎、掘金、CSDN、头条、微博、B站、简书 等 20+ 平台')
   console.log()
   console.log(chalk.bold('快速开始:'))
+  console.log(`  ${chalk.cyan('wechatsync setup')}                  一键配置 AI 助手 (WorkBuddy/Claude/Trae) 并配对扩展`)
+  console.log(`  ${chalk.cyan('wechatsync doctor')}                 诊断扩展连接与各平台登录状态`)
   console.log(`  ${chalk.cyan('wechatsync sync article.md')}        同步 Markdown 文件`)
   console.log(`  ${chalk.cyan('wechatsync sync article.html')}      同步 HTML 文件 (保留自定义排版)`)
   console.log(`  ${chalk.cyan('wechatsync extract -o out.md')}      从浏览器提取文章`)

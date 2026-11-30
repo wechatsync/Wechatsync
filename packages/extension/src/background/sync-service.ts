@@ -13,6 +13,7 @@ import {
 import { DEFAULT_PREPROCESS_CONFIG, markdownToHtml } from '@wechatsync/core'
 import * as wordpressAdapter from '../adapters/cms/wordpress'
 import * as metaweblogAdapter from '../adapters/cms/metaweblog'
+import { trackSyncStart, trackCmsSync, updateCumulativeStats } from '../lib/analytics'
 import { createLogger } from '../lib/logger'
 
 const logger = createLogger('SyncService')
@@ -317,6 +318,9 @@ export async function performSync(
   // CMS 内容也需要源平台链接清理，走 content script 预处理
   let cmsArticle = normalizedArticle
   if (cmsPlatformIds.length > 0) {
+    if (dslPlatformIds.length === 0) {
+      trackSyncStart(source, cmsPlatformIds).catch(() => {})
+    }
     const rawHtml = normalizedArticle.html || normalizedArticle.content || ''
     if (rawHtml) {
       // CMS 只需要源平台链接清理，关闭破坏性选项（旧版 CMS 内容是原样直传的）
@@ -401,6 +405,10 @@ export async function performSync(
         draftOnly: true,
         message: result.message,
         error: result.error,
+      }
+      trackCmsSync(source, account.type, result.success).catch(() => {})
+      if (result.success && dslPlatformIds.length === 0) {
+        updateCumulativeStats([accountId]).catch(() => {})
       }
       allResults.push(cmsResult)
       syncState.results.push(cmsResult)

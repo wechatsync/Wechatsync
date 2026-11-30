@@ -24,6 +24,7 @@ interface McpStatus {
   connected: boolean
   token?: string
   serverUrl?: string
+  pairedAt?: number | null
 }
 
 interface CMSAccount {
@@ -57,6 +58,7 @@ export function SettingsDrawer({ open, onClose }: SettingsDrawerProps) {
           connected: response.connected ?? false,
           token: response.token,
           serverUrl: response.serverUrl,
+          pairedAt: response.pairedAt ?? null,
         })
         setServerUrlInput(response.serverUrl || '')
       }
@@ -101,18 +103,25 @@ export function SettingsDrawer({ open, onClose }: SettingsDrawerProps) {
 
   // MCP 状态轮询 + 通知 background 加速重连
   useEffect(() => {
-    if (!open || !mcpStatus.enabled) return
+    if (!open) return
 
-    // 通知 background：用户正在关注，加速重连
-    chrome.runtime.sendMessage({ type: 'MCP_WATCH_START' })
+    if (mcpStatus.enabled) {
+      chrome.runtime.sendMessage({ type: 'MCP_WATCH_START' })
+    }
 
     const interval = setInterval(() => {
       chrome.runtime.sendMessage({ type: 'MCP_STATUS' }, (response) => {
         if (response && !response.error) {
-          setMcpStatus(prev => ({ ...prev, connected: response.connected ?? false }))
+          setMcpStatus(prev => ({
+            ...prev,
+            enabled: response.enabled ?? prev.enabled,
+            connected: response.connected ?? false,
+            token: response.token ?? prev.token,
+            pairedAt: response.pairedAt ?? prev.pairedAt,
+          }))
         }
       })
-    }, 3000)
+    }, 2000)
 
     return () => {
       clearInterval(interval)
@@ -312,14 +321,27 @@ export function SettingsDrawer({ open, onClose }: SettingsDrawerProps) {
                   <div className="flex items-center gap-2">
                     {mcpStatus.connected ? (
                       <PlugZap className="w-5 h-5 text-green-500" />
+                    ) : mcpStatus.enabled && mcpStatus.pairedAt ? (
+                      <PlugZap className="w-5 h-5 text-primary" />
                     ) : (
                       <Plug className="w-5 h-5 text-muted-foreground" />
                     )}
                     <div>
                       <p className="text-sm font-medium">CLI / MCP 连接</p>
-                      <p className="text-xs text-muted-foreground">
+                      <p className={cn(
+                        'text-xs',
+                        mcpStatus.connected
+                          ? 'text-green-600 font-medium'
+                          : mcpStatus.enabled && mcpStatus.pairedAt
+                            ? 'text-primary font-medium'
+                            : 'text-muted-foreground'
+                      )}>
                         {mcpStatus.enabled
-                          ? mcpStatus.connected ? '已连接' : '等待连接...'
+                          ? mcpStatus.connected
+                            ? '已连接（实时在线）'
+                            : mcpStatus.pairedAt
+                              ? '已配对就绪（AI 调用时自动连接）'
+                              : '已启用，等待配对或连接...'
                           : '未启用'}
                       </p>
                     </div>

@@ -8,6 +8,7 @@
 import { WebSocketServer, WebSocket } from 'ws'
 import http from 'http'
 import type { RequestMessage, ResponseMessage } from './types.js'
+import { resolveToken, runBrowserPairing } from './config.js'
 
 // WebSocket 状态常量 (readyState: 1 = OPEN)
 const WS_OPEN = WebSocket.OPEN
@@ -24,9 +25,12 @@ export class ExtensionBridge {
   }>()
   private requestTimeout = 360000 // 6 minutes (图片多时需要更长时间)
   private connectionResolvers: Array<() => void> = []
+  private heartbeatTimer: NodeJS.Timeout | null = null
+  private missedHeartbeats = 0
+  private syncMutex: Promise<unknown> = Promise.resolve()
 
-  // 安全验证 token（从环境变量读取，优先使用 WECHATSYNC_TOKEN）
-  private token: string = process.env.WECHATSYNC_TOKEN || process.env.MCP_TOKEN || ''
+  // 安全验证 token（优先读取环境变量，回退读取 ~/.wechatsync/config.json）
+  private token: string = resolveToken().token
 
   // 是否静默模式（CLI 使用时不输出日志）
   private silent: boolean = false
@@ -34,12 +38,43 @@ export class ExtensionBridge {
   constructor(private port: number = 9527, options?: { silent?: boolean }) {
     this.silent = options?.silent ?? false
     if (!this.silent) {
-      if (this.token) {
-        console.error('[Bridge] Token authentication enabled')
+      const resolved = resolveToken()
+      if (resolved.token) {
+        console.error(`[Bridge] Token loaded (${resolved.source})`)
       } else {
-        console.error('[Bridge] Warning: MCP_TOKEN not set, requests may be rejected by extension')
+        console.error('[Bridge] Not paired yet — browser pairing will start automatically on first request')
       }
     }
+  }
+
+  /**
+   * 动态获取最新有效 Token（支持运行期间完成配对后免重启即时生效）
+   */
+  getEffectiveToken(): string {
+    const latest = resolveToken().token
+    if (latest) {
+      this.token = latest
+    }
+    return this.token
+  }
+
+  /**
+   * 确保本地已有配对 Token；若缺失且允许自动配对，则弹出浏览器确认页完成绑定
+   */
+  async ensureToken(options?: { autoPair?: boolean; timeoutMs?: number }): Promise<string> {
+    const existing = this.getEffectiveToken()
+    if (existing) return existing
+
+    if (options?.autoPair !== false) {
+      if (!this.silent) {
+        console.error('[Bridge] Opening browser pairing page to connect Chrome extension...')
+      }
+      const paired = await runBrowserPairing({ timeoutMs: options?.timeoutMs ?? 120000 })
+      this.token = paired.token
+      return paired.token
+    }
+
+    return ''
   }
 
   /**
@@ -78,7 +113,17 @@ export class ExtensionBridge {
 
         this.wss.on('connection', (ws: any) => {
           if (!this.silent) console.error('[Bridge] Extension connected')
+          // 若存在旧半死连接，先强制关闭避免僵尸句柄残留
+          if (this.client && this.client !== ws) {
+            try {
+              this.client.terminate()
+            } catch {
+              // ignore
+            }
+          }
           this.client = ws
+          this.missedHeartbeats = 0
+          this.startHeartbeat()
 
           // 通知等待连接的 Promise
           for (const resolver of this.connectionResolvers) {
@@ -91,8 +136,11 @@ export class ExtensionBridge {
           })
 
           ws.on('close', () => {
-            if (!this.silent) console.error('[Bridge] Extension disconnected')
-            this.client = null
+            if (this.client === ws) {
+              if (!this.silent) console.error('[Bridge] Extension disconnected')
+              this.client = null
+              this.stopHeartbeat()
+            }
           })
 
           ws.on('error', (error: Error) => {
@@ -170,6 +218,7 @@ export class ExtensionBridge {
    * 停止服务器
    */
   stop(): void {
+    this.stopHeartbeat()
     if (this.wss) {
       this.wss.close()
       this.wss = null
@@ -177,6 +226,44 @@ export class ExtensionBridge {
     if (this.httpServer) {
       this.httpServer.close()
       this.httpServer = null
+    }
+  }
+
+  /**
+   * 启动 20s 周期心跳（保活 Chrome MV3 Service Worker 并清理半开僵尸连接）
+   */
+  private startHeartbeat(): void {
+    this.stopHeartbeat()
+    this.heartbeatTimer = setInterval(async () => {
+      if (!this.client || this.client.readyState !== WS_OPEN) {
+        this.stopHeartbeat()
+        return
+      }
+      try {
+        await this.sendRawRequest('ping', undefined, 8000)
+        this.missedHeartbeats = 0
+      } catch {
+        this.missedHeartbeats++
+        if (this.missedHeartbeats >= 2 && this.client) {
+          if (!this.silent) console.error('[Bridge] Extension heartbeat lost, terminating stale socket')
+          try {
+            this.client.terminate()
+          } catch {
+            // ignore
+          }
+          this.client = null
+          this.stopHeartbeat()
+        }
+      }
+    }, 20000)
+    // 不阻塞 Node 进程自然退出
+    this.heartbeatTimer.unref?.()
+  }
+
+  private stopHeartbeat(): void {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer)
+      this.heartbeatTimer = null
     }
   }
 
@@ -191,14 +278,40 @@ export class ExtensionBridge {
   }
 
   /**
-   * 检查 Extension 是否已连接
+   * 同步检查当前实例（PRIMARY）是否已直连 Extension
    */
   isConnected(): boolean {
     if (this.isServerMode) {
       return this.client !== null && this.client.readyState === WS_OPEN
+    }
+    return false
+  }
+
+  /**
+   * 异步确保与 Extension 建立可用连接（同时兼容 PRIMARY 与 SECONDARY 多开模式）
+   */
+  async ensureConnected(timeoutMs: number = 6000): Promise<boolean> {
+    if (this.isServerMode) {
+      if (this.client !== null && this.client.readyState === WS_OPEN) {
+        return true
+      }
+      try {
+        await this.waitForConnection(timeoutMs)
+        return true
+      } catch {
+        return false
+      }
     } else {
-      // SECONDARY 模式：无法同步检查，需要用 checkPrimaryHealth 异步验证
-      return false
+      const health = await this.checkPrimaryHealth()
+      if (health.connected) {
+        return true
+      }
+      try {
+        await this.waitForConnection(timeoutMs)
+        return true
+      } catch {
+        return false
+      }
     }
   }
 
@@ -418,6 +531,21 @@ export class ExtensionBridge {
    * 直接通过 WebSocket 发送请求（服务器模式）
    */
   private async requestInternal<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T> {
+    if (method === 'syncArticle') {
+      // 串行化同步请求，防止多个 AI 客户端并发覆盖扩展全局 activeSyncState
+      const run = () => this.sendRawRequest<T>(method, params, this.requestTimeout)
+      const next = this.syncMutex.then(run, run)
+      this.syncMutex = next.then(() => undefined, () => undefined)
+      return next
+    }
+    return this.sendRawRequest<T>(method, params, this.requestTimeout)
+  }
+
+  private async sendRawRequest<T = unknown>(
+    method: string,
+    params: Record<string, unknown> | undefined,
+    timeoutMs: number
+  ): Promise<T> {
     if (!this.client || this.client.readyState !== WS_OPEN) {
       throw new Error('Extension not connected. Please ensure the Chrome extension is running.')
     }
@@ -426,7 +554,7 @@ export class ExtensionBridge {
     const message: RequestMessage = {
       id,
       method,
-      token: this.token,  // 发送 token 供插件端验证
+      token: this.getEffectiveToken(),  // 动态发送最新 token 供插件端验证
       params
     }
 
@@ -434,7 +562,7 @@ export class ExtensionBridge {
       const timeout = setTimeout(() => {
         this.pendingRequests.delete(id)
         reject(new Error(`Request timeout: ${method}`))
-      }, this.requestTimeout)
+      }, timeoutMs)
 
       this.pendingRequests.set(id, { resolve: resolve as (value: unknown) => void, reject, timeout })
 

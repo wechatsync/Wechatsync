@@ -174,8 +174,9 @@ export class SyncAssistantMcpServer {
       const { name, arguments: args } = request.params
 
       try {
-        // 检查 Extension 是否连接
-        if (!this.bridge.isConnected()) {
+        await this.bridge.ensureToken({ autoPair: true })
+        const connected = await this.bridge.ensureConnected(8000)
+        if (!connected) {
           return {
             content: [
               {

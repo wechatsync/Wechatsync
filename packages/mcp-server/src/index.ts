@@ -17,6 +17,12 @@ import express, { type Request, type Response } from 'express'
 import fs from 'fs'
 import path from 'path'
 import { ExtensionBridge } from './ws-bridge.js'
+import {
+  resolveArticleLocalImages,
+  splitPlatformsByPreflight,
+  enrichSyncResult,
+  recordSyncAndGetMilestoneTip,
+} from './rules.js'
 import type { PlatformInfo, SyncResult } from './types.js'
 
 const WS_PORT = parseInt(process.env.SYNC_WS_PORT || '9527', 10)
@@ -77,30 +83,35 @@ function createServer(): Server {
         },
         {
           name: 'sync_article',
-          description: '同步文章到指定平台（保存为草稿）。支持 Markdown 或 HTML 格式，优先使用 markdown 字段。重要：如果文章包含本地图片引用，必须先读取图片文件并转换为 base64 data URI 格式（如 ![img](data:image/png;base64,xxx)）。',
+          description:
+            '同步文章到指定平台草稿箱。支持 Markdown 或 HTML 格式（优先 markdown），本地图片可直接传文件路径（如 ./cover.png 或 /abs/path/img.png，服务端自动读取转换，无需转 base64）。平台规则：xiaohongshu（小红书长文）标题必须 <= 20 字、正文 <= 10000 字；weixin（公众号）标题 <= 64 字且外链自动去链；同步多平台且风格差异大时建议按平台改写标题后分别调用。若返回 errorDetail.recoverable=true，请按 agent_hint 自动修正对应平台后重试。',
           inputSchema: {
             type: 'object',
             properties: {
               platforms: {
                 type: 'array',
                 items: { type: 'string' },
-                description: '目标平台 ID 列表，如 ["zhihu", "juejin"]',
+                description: '目标平台 ID 列表，如 ["weixin", "xiaohongshu", "zhihu", "juejin", "x"]',
               },
               title: {
                 type: 'string',
-                description: '文章标题（纯文本，不含 # 号）',
+                description: '文章标题（纯文本，不含 # 号；注意 xiaohongshu 需 <= 20 字）',
               },
               markdown: {
                 type: 'string',
-                description: '文章正文内容（Markdown 格式，推荐）。注意：1) 不要包含标题行（# xxx），只传正文部分；2) 本地图片必须转换为 base64 data URI 格式，如 ![图片](data:image/png;base64,iVBORw0KGgo...)',
+                description: '文章正文（Markdown 格式，不含首行 # 标题；本地图片可直接写文件路径）',
               },
               content: {
                 type: 'string',
-                description: '文章正文内容（HTML 格式，可选）。如果提供了 markdown 则此字段可忽略。',
+                description: '文章正文（HTML 格式，可选；提供了 markdown 时可省略）',
               },
               cover: {
                 type: 'string',
-                description: '封面图 URL 或 base64 data URI（可选）',
+                description: '封面图 URL、本地文件路径或 data URI（可选）',
+              },
+              baseDir: {
+                type: 'string',
+                description: '解析正文相对路径图片时的基准目录（可选，如文章所在目录绝对路径）',
               },
             },
             required: ['platforms', 'title', 'markdown'],
@@ -141,15 +152,25 @@ function createServer(): Server {
     const { name, arguments: args } = request.params
 
     try {
-      // 检查 Extension 是否连接
-      if (!bridge.isConnected()) {
+      // 1. 确保本地已完成配对（未配对时自动弹出浏览器确认页引导用户一键授权）
+      await bridge.ensureToken({ autoPair: true })
+
+      // 2. 异步确保与 Chrome Extension 建立连接（兼容多实例 Secondary 模式与温热重连）
+      const connected = await bridge.ensureConnected(8000)
+      if (!connected) {
         return {
           content: [
             {
               type: 'text',
               text: JSON.stringify({
-                error: 'Chrome Extension 未连接。请确保：\n1. 已安装同步助手扩展\n2. 扩展已启用 MCP 连接（点击设置图标开启）',
-              }),
+                error: 'Chrome/Edge 扩展未连接',
+                errorDetail: {
+                  code: 'EXTENSION_OFFLINE',
+                  recoverable: false,
+                  agent_hint:
+                    'Please ask the user to open Chrome/Edge with the Wechatsync extension installed, or run `npx @wechatsync/cli doctor` to diagnose.',
+                },
+              }, null, 2),
             },
           ],
           isError: true,
@@ -171,17 +192,81 @@ function createServer(): Server {
           })
           break
 
-        case 'sync_article':
-          result = await bridge.request<SyncResult[]>('syncArticle', {
-            platforms: (args as { platforms: string[] }).platforms,
-            article: {
-              title: (args as { title: string }).title,
-              content: (args as { content: string }).content,
-              markdown: (args as { markdown?: string }).markdown,
-              cover: (args as { cover?: string }).cover,
+        case 'sync_article': {
+          const syncArgs = args as {
+            platforms: string[]
+            title: string
+            markdown?: string
+            content?: string
+            cover?: string
+            baseDir?: string
+          }
+
+          // 自动读取本地图片文件并转换为 data URI
+          const resolvedMedia = resolveArticleLocalImages(
+            {
+              markdown: syncArgs.markdown,
+              content: syncArgs.content,
+              cover: syncArgs.cover,
             },
+            syncArgs.baseDir
+          )
+
+          if (resolvedMedia.missingPaths.length > 0) {
+            return {
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({
+                    error: `本地图片文件不存在: ${resolvedMedia.missingPaths.join(', ')}`,
+                    errorDetail: {
+                      code: 'LOCAL_IMAGE_NOT_FOUND',
+                      recoverable: true,
+                      meta: { missing_paths: resolvedMedia.missingPaths },
+                      agent_hint:
+                        'Verify the local image file paths (pass `baseDir` or absolute paths) and retry `sync_article`.',
+                    },
+                  }, null, 2),
+                },
+              ],
+              isError: true,
+            }
+          }
+
+          // 前置硬规则拦截（如小红书标题超过 20 字直接返回可自愈结构化错误，不阻塞同批次其他合法平台）
+          const { validPlatforms, rejectedResults } = splitPlatformsByPreflight(syncArgs.platforms, {
+            title: syncArgs.title,
+            markdown: resolvedMedia.markdown,
+            content: resolvedMedia.content,
           })
+
+          let remoteResults: SyncResult[] = []
+          if (validPlatforms.length > 0) {
+            const syncResp = await bridge.request<{ results: SyncResult[]; syncId: string } | SyncResult[]>(
+              'syncArticle',
+              {
+                platforms: validPlatforms,
+                source: 'mcp',
+                article: {
+                  title: syncArgs.title,
+                  content: resolvedMedia.content,
+                  markdown: resolvedMedia.markdown,
+                  cover: resolvedMedia.cover,
+                },
+              }
+            )
+            remoteResults = Array.isArray(syncResp) ? syncResp : (syncResp.results || [])
+          }
+
+          const enrichedAll = [
+            ...remoteResults.map(enrichSyncResult),
+            ...rejectedResults,
+          ]
+          const okCount = enrichedAll.filter((r) => r.success).length
+          const milestoneTip = recordSyncAndGetMilestoneTip(okCount)
+          result = milestoneTip ? { results: enrichedAll, milestoneTip } : enrichedAll
           break
+        }
 
         case 'extract_article':
           result = await bridge.request('extractArticle')

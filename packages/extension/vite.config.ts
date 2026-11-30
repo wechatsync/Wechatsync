@@ -79,6 +79,12 @@ function copyStaticFilesPlugin() {
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, __dirname, '')
   const isDev = mode === 'development'
+  if (!isDev && (!env.VITE_GA_MEASUREMENT_ID || !env.VITE_GA_API_SECRET)) {
+    console.warn(
+      '\n⚠️  [Analytics Warning] VITE_GA_MEASUREMENT_ID or VITE_GA_API_SECRET is missing in packages/extension/.env!\n' +
+      '   GA4 events will be disabled in this build. Set both keys in packages/extension/.env before packaging a release.\n'
+    )
+  }
   return {
     plugins: [
       {

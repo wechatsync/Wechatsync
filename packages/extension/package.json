@@ -7,7 +7,8 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
-    "prod": "npm run build && cd dist && zip -r ../wechatsync-v$(node -p \"require('../package.json').version\").zip .",
+    "check:ga": "node -e \"const fs=require('fs');const env=fs.existsSync('.env')?fs.readFileSync('.env','utf8'):'';if(!process.env.ALLOW_NO_GA&&(!/VITE_GA_MEASUREMENT_ID=\\S+/.test(env)||!/VITE_GA_API_SECRET=\\S+/.test(env))){console.error('❌ 拒绝打包：packages/extension/.env 缺少 VITE_GA_MEASUREMENT_ID 或 VITE_GA_API_SECRET（如需跳过请设 ALLOW_NO_GA=1）');process.exit(1)}\"",
+    "prod": "npm run check:ga && npm run build && cd dist && zip -r ../wechatsync-v$(node -p \"require('../package.json').version\").zip .",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
     "clean": "rm -rf dist",

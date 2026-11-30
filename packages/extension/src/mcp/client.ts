@@ -57,9 +57,9 @@ class McpClient {
   // 温热阶段：刚断开，快速重连
   private readonly warmMinInterval = 500   // 500ms
   private readonly warmMaxInterval = 5000  // 5s 封顶
-  // 冷却阶段：长时间未连接，减少资源消耗
-  private readonly coldMinInterval = 10000 // 10s
-  private readonly coldMaxInterval = 60000 // 60s 封顶
+  // 冷却阶段：本地回环重连开销极低，封顶 3s 确保 CLI/MCP 随时秒连
+  private readonly coldMinInterval = 1000  // 1s
+  private readonly coldMaxInterval = 3000  // 3s 封顶
   private readonly maxReconnectAttempts = Infinity // mcpEnabled=true 时永远重试
 
   // 分片上传管理
@@ -268,6 +268,19 @@ class McpClient {
       let result: unknown
       let error: { code: number; message: string } | undefined
 
+      // 心跳探针免鉴权快速响应（用于保活 MV3 Service Worker 与诊断连接状态，不返回敏感数据）
+      if (message.method === 'ping') {
+        this.ws?.send(JSON.stringify({
+          id: message.id,
+          result: {
+            pong: true,
+            version: chrome.runtime.getManifest().version,
+            tokenValid: Boolean(this.token && message.token === this.token),
+          },
+        }))
+        return
+      }
+
       // Token 验证
       if (!this.token) {
         error = {
@@ -360,10 +373,11 @@ class McpClient {
         }
 
         // 使用 sync-service 进行同步（支持 DSL 平台 + CMS 账户、历史记录、状态保存）
+        const syncSource = typeof params?.source === 'string' && params.source ? params.source : 'mcp'
         const { results, syncId } = await performSync(
           article,
           platforms,
-          { source: 'mcp' }
+          { source: syncSource }
         )
 
         return { results, syncId }

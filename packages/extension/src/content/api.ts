@@ -308,3 +308,57 @@ if (document.readyState === 'loading') {
   injectAPI();
 }
 
+/**
+ * 本机 CLI / MCP 一键配对页握手（仅顶层窗口 http://127.0.0.1:<port>/pair 激活）
+ */
+function setupLocalPairingBridge() {
+  if (
+    window.top !== window ||
+    location.protocol !== 'http:' ||
+    location.hostname !== '127.0.0.1' ||
+    location.pathname !== '/pair'
+  ) {
+    return;
+  }
+
+  const version = chrome.runtime.getManifest().version;
+  const postPairMsg = (payload: Record<string, unknown>) => {
+    window.postMessage(JSON.stringify({ __wechatsyncPair: true, ...payload }), location.origin);
+  };
+
+  const markReady = () => {
+    document.documentElement.dataset.wechatsyncExtension = version;
+    postPairMsg({ type: 'ready', version });
+
+    const btn = document.getElementById('wechatsync-pair-approve-btn');
+    if (btn && !btn.dataset.wsBound) {
+      btn.dataset.wsBound = '1';
+      btn.addEventListener('click', (ev) => {
+        if (!ev.isTrusted) return;
+        const nonce = new URLSearchParams(location.search).get('nonce') || '';
+        const port = Number(location.port);
+        document.documentElement.dataset.wechatsyncPairState = 'pending';
+        postPairMsg({ type: 'pending' });
+        chrome.runtime.sendMessage(
+          { type: 'MCP_PAIR', payload: { port, nonce } },
+          (resp) => {
+            const error = chrome.runtime.lastError?.message || resp?.error;
+            document.documentElement.dataset.wechatsyncPairState = error ? 'error' : 'done';
+            postPairMsg(
+              error ? { type: 'result', success: false, error } : { type: 'result', success: true }
+            );
+          }
+        );
+      });
+    }
+  };
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', markReady);
+  } else {
+    markReady();
+  }
+}
+
+setupLocalPairingBridge();
+

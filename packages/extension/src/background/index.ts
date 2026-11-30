@@ -52,6 +52,7 @@ type MessageAction =
   | { type: 'MCP_ENABLE' }
   | { type: 'MCP_DISABLE' }
   | { type: 'MCP_STATUS' }
+  | { type: 'MCP_PAIR'; payload: { port: number; nonce: string } }
   | { type: 'MCP_SET_SERVER_URL'; payload: { url: string } }
   | { type: 'MCP_WATCH_START' }
   | { type: 'MCP_WATCH_STOP' }
@@ -386,14 +387,64 @@ async function handleMessage(message: MessageAction, sender?: chrome.runtime.Mes
     }
 
     case 'MCP_STATUS': {
-      const storage = await chrome.storage.local.get(['mcpEnabled', 'mcpToken', 'mcpServerUrl'])
+      const storage = await chrome.storage.local.get(['mcpEnabled', 'mcpToken', 'mcpServerUrl', 'mcpPairedAt'])
       const mcpStatus = getMcpStatus()
       return {
         enabled: storage.mcpEnabled ?? false,
         connected: mcpStatus.connected,
         token: storage.mcpToken,  // 返回 token 供 MCP Server 使用
         serverUrl: storage.mcpServerUrl || '',
+        pairedAt: storage.mcpPairedAt || null,
       }
+    }
+
+    case 'MCP_PAIR': {
+      // 仅接受来自本机 127.0.0.1 /pair 配对页的握手请求
+      const senderUrl = sender?.url || sender?.tab?.url || ''
+      let parsedUrl: URL
+      try {
+        parsedUrl = new URL(senderUrl)
+      } catch {
+        throw new Error('Invalid sender URL')
+      }
+      if (parsedUrl.protocol !== 'http:' || parsedUrl.hostname !== '127.0.0.1' || parsedUrl.pathname !== '/pair') {
+        throw new Error('Unauthorized pairing origin')
+      }
+
+      const { port, nonce } = message.payload || {}
+      if (!Number.isInteger(port) || port < 1024 || port > 65535 || Number(parsedUrl.port) !== port) {
+        throw new Error('Invalid pairing port')
+      }
+      if (typeof nonce !== 'string' || !/^[a-zA-Z0-9_-]{16,128}$/.test(nonce)) {
+        throw new Error('Invalid pairing nonce')
+      }
+
+      const storage = await chrome.storage.local.get(['mcpToken', 'mcpServerUrl'])
+      const token = storage.mcpToken || crypto.randomUUID()
+      const pairedAt = Date.now()
+      await chrome.storage.local.set({ mcpEnabled: true, mcpToken: token, mcpPairedAt: pairedAt })
+      mcpClient.setToken(token)
+      if (storage.mcpServerUrl) {
+        mcpClient.setServerUrl(storage.mcpServerUrl)
+      }
+      startMcpClient()
+
+      const confirmRes = await fetch(`http://127.0.0.1:${port}/pair/confirm`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          nonce,
+          token,
+          version: chrome.runtime.getManifest().version,
+        }),
+      })
+      if (!confirmRes.ok) {
+        throw new Error(`Pairing callback failed (${confirmRes.status})`)
+      }
+
+      trackMcpUsage('enable').catch(() => {})
+      trackMilestone('mcp_user').catch(() => {})
+      return { success: true }
     }
 
     case 'TRACK_ARTICLE_EXTRACT': {
@@ -707,7 +758,7 @@ chrome.runtime.onInstalled.addListener(async details => {
     const currentVersion = chrome.runtime.getManifest().version
 
     // 重要版本升级时显示更新日志
-    const showChangelogVersions = ['2.0.8', '2.0.9']
+    const showChangelogVersions = ['2.0.8', '2.0.9', '2.0.10']
     if (
       showChangelogVersions.includes(currentVersion) ||
       (previousVersion.startsWith('1.') && currentVersion.startsWith('2.'))
@@ -782,12 +833,17 @@ preCheckPlatformsAuth()
 chrome.alarms.create('daily_growth_metrics', { periodInMinutes: 24 * 60 })
 // 设置远程配置定期拉取（每 6 小时）
 chrome.alarms.create('remote_config_fetch', { periodInMinutes: 6 * 60 })
+// 设置 MCP 后台唤醒保活（每 30 秒检查一次，防止 MV3 Service Worker 休眠断连）
+chrome.alarms.create('mcp_keepalive', { periodInMinutes: 0.5 })
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === 'daily_growth_metrics') {
     trackGrowthMetrics().catch(() => {})
   }
   if (alarm.name === 'remote_config_fetch') {
     fetchRemoteConfig().catch(() => {})
+  }
+  if (alarm.name === 'mcp_keepalive') {
+    initMcpIfEnabled().catch(() => {})
   }
 })
 
