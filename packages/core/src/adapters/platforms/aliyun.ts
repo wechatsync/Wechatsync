@@ -1,5 +1,6 @@
 /** 阿里云开发者社区：使用网页编辑器接口新建 Markdown 草稿。 */
 import { CodeAdapter } from '../code-adapter'
+import { convertWebpForUpload } from '../../lib/image-convert'
 import { uploadMarkdownImages } from '../../lib/markdown-image-upload'
 import type { PublishOptions } from '../types'
 import type { Article, AuthResult, PlatformMeta, SyncResult } from '../../types'
@@ -151,19 +152,15 @@ export class AliyunAdapter extends CodeAdapter {
   }
 
   private async uploadFile(file: Blob, csrf: CsrfConfig, filename?: string): Promise<string> {
-    const extensions: Record<string, string> = {
-      'image/png': 'png',
-      'image/jpeg': 'jpg',
-      'image/gif': 'gif',
-      'image/webp': 'webp',
-    }
-    const extension = extensions[file.type]
-    if (!extension || !file.size) throw new Error('图片上传失败：图片为空或格式不受支持')
+    const { blob: uploadBlob, ext: extension, filename: resolvedFilename } = await convertWebpForUpload(file, {
+      filename,
+    })
+    if (!extension || !uploadBlob.size) throw new Error('图片上传失败：图片为空或格式不受支持')
     const info = await this.postApi<UploadInfo>(
       'image/getImageUploadUrl',
       {
-        imageName: filename?.split(/[\\/]/).pop() || `wechatsync-${Date.now()}.${extension}`,
-        imageSize: file.size,
+        imageName: resolvedFilename?.split(/[\\/]/).pop() || `wechatsync-${Date.now()}.${extension}`,
+        imageSize: uploadBlob.size,
       },
       csrf,
       '获取阿里云图片上传地址'
@@ -187,7 +184,7 @@ export class AliyunAdapter extends CodeAdapter {
           'content-type': info.header['content-type'],
           'x-oss-meta-author': info.header['x-oss-meta-author'],
         },
-        body: file,
+        body: uploadBlob,
       },
       '上传阿里云图片'
     )

@@ -1,5 +1,6 @@
 /** 少数派网页编辑器适配器：同步到草稿箱。 */
 import { CodeAdapter } from '../code-adapter'
+import { convertWebpForUpload } from '../../lib/image-convert'
 import { uploadMarkdownImages } from '../../lib/markdown-image-upload'
 import { markdownToHtml } from '../../lib/turndown'
 import type { PublishOptions } from '../types'
@@ -164,43 +165,11 @@ export class SspaiAdapter extends CodeAdapter {
     return this.uploadImageFile(await response.blob(), token)
   }
 
-  private async convertWebpToSupported(file: Blob): Promise<Blob> {
-    if (typeof createImageBitmap !== 'function' || typeof OffscreenCanvas !== 'function') {
-      throw new Error('图片上传失败：少数派不支持 WebP 格式，且当前环境无法自动转换')
-    }
-    const bitmap = await createImageBitmap(file)
-    try {
-      const canvas = new OffscreenCanvas(bitmap.width, bitmap.height)
-      const ctx = canvas.getContext('2d')
-      if (!ctx) throw new Error('图片上传失败：无法创建画布转换 WebP 图片')
-      ctx.drawImage(bitmap, 0, 0)
-      const png = await canvas.convertToBlob({ type: 'image/png' })
-      if (png.size > 0 && png.size <= MAX_IMAGE_SIZE) return png
-      const jpeg = await canvas.convertToBlob({ type: 'image/jpeg', quality: 0.9 })
-      if (jpeg.size > 0 && jpeg.size <= MAX_IMAGE_SIZE) return jpeg
-      throw new Error('图片上传失败：WebP 转换后仍超过 5 MB 限制')
-    } finally {
-      bitmap.close()
-    }
-  }
-
   private async uploadImageFile(file: Blob, token: string, filename?: string): Promise<string> {
-    const extensions: Record<string, string> = {
-      'image/jpeg': 'jpg',
-      'image/png': 'png',
-      'image/gif': 'gif',
-    }
-    let uploadBlob = file
-    let mime = uploadBlob.type.toLowerCase().split(';')[0]
-    let resolvedFilename = filename
-    if (mime === 'image/webp') {
-      uploadBlob = await this.convertWebpToSupported(uploadBlob)
-      mime = uploadBlob.type.toLowerCase().split(';')[0]
-      if (resolvedFilename && /\.webp$/i.test(resolvedFilename)) {
-        resolvedFilename = resolvedFilename.replace(/\.webp$/i, `.${extensions[mime] || 'png'}`)
-      }
-    }
-    const ext = extensions[mime]
+    const { blob: uploadBlob, ext, filename: resolvedFilename } = await convertWebpForUpload(file, {
+      filename,
+      maxSize: MAX_IMAGE_SIZE,
+    })
     if (!ext || !uploadBlob.size || uploadBlob.size > MAX_IMAGE_SIZE) {
       throw new Error('图片上传失败：仅支持不超过 5 MB 的 JPEG、PNG、GIF 或 WebP 图片')
     }
