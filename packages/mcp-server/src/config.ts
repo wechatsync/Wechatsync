@@ -364,7 +364,7 @@ function renderPairPageHtml(nonce: string, pairUrl: string): string {
       <!-- 状态 1：已检测到新版扩展（一键连接） -->
       <div id="view-ready" class="hidden">
         <h1>连接文章同步助手</h1>
-        <p class="desc">授权后，本机 WorkBuddy、Trae、Cursor、Claude 等 AI 助手可将文章直接存入你已登录的公众号、小红书、知乎等 29+ 平台草稿箱。</p>
+        <p class="desc">授权后，本机 WorkBuddy、Trae、Cursor、Claude 等 AI 助手可将文章直接存入你已登录的公众号、小红书、知乎等 30+ 平台草稿箱。</p>
         <button id="wechatsync-pair-approve-btn" class="btn btn-gradient">确认授权连接</button>
         <div id="ready-error" class="err hidden"></div>
         <div class="trust-note">开源免费 · 账号 Cookie 始终留在你的本地浏览器</div>
