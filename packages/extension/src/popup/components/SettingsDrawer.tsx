@@ -2,6 +2,7 @@ import { useState, useEffect, useRef } from 'react'
 import { X, Plug, PlugZap, Plus, Trash2, ChevronRight, ArrowLeft, Eye, EyeOff } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { trackFeatureDiscovery } from '../../lib/analytics'
+import { isBuiltInTrustedOrigin, normalizeWebOrigin, TRUSTED_WEB_ORIGINS_KEY } from '../../lib/trusted-origins'
 
 const HIDDEN_PLATFORMS_KEY = 'hiddenPlatforms'
 
@@ -45,6 +46,8 @@ export function SettingsDrawer({ open, onClose }: SettingsDrawerProps) {
   const [allPlatforms, setAllPlatforms] = useState<PlatformInfo[]>([])
   const [hiddenPlatforms, setHiddenPlatforms] = useState<Set<string>>(new Set())
   const [view, setView] = useState<DrawerView>('main')
+  const [extraOrigins, setExtraOrigins] = useState<string[]>([])
+  const [originInput, setOriginInput] = useState('')
 
   // 获取状态
   useEffect(() => {
@@ -72,6 +75,11 @@ export function SettingsDrawer({ open, onClose }: SettingsDrawerProps) {
     // 悬浮按钮设置
     chrome.storage.local.get('floatingButtonEnabled', (result) => {
       setFloatingButtonEnabled(result.floatingButtonEnabled ?? false)
+    })
+
+    chrome.storage.local.get(TRUSTED_WEB_ORIGINS_KEY, (result) => {
+      const saved = result[TRUSTED_WEB_ORIGINS_KEY]
+      setExtraOrigins(Array.isArray(saved) ? saved.filter((item) => typeof item === 'string') : [])
     })
 
     // 深度格式清理
@@ -166,6 +174,27 @@ export function SettingsDrawer({ open, onClose }: SettingsDrawerProps) {
       })
       setMcpStatus(prev => ({ ...prev, serverUrl: value.trim() }))
     }, 800)
+  }
+
+  const saveExtraOrigins = async (next: string[]) => {
+    setExtraOrigins(next)
+    await chrome.storage.local.set({ [TRUSTED_WEB_ORIGINS_KEY]: next })
+  }
+
+  const addTrustedOrigin = async (raw: string) => {
+    const origin = normalizeWebOrigin(raw)
+    if (!origin || isBuiltInTrustedOrigin(origin) || extraOrigins.includes(origin)) {
+      setOriginInput('')
+      return
+    }
+    await saveExtraOrigins([...extraOrigins, origin])
+    setOriginInput('')
+  }
+
+  const trustCurrentTab = async () => {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true })
+    if (!tab?.url) return
+    await addTrustedOrigin(tab.url)
   }
 
   // 切换悬浮按钮
@@ -410,6 +439,55 @@ export function SettingsDrawer({ open, onClose }: SettingsDrawerProps) {
                       'absolute top-1 w-4 h-4 rounded-full bg-white transition-transform',
                       floatingButtonEnabled ? 'translate-x-6' : 'translate-x-1'
                     )} />
+                  </button>
+                </div>
+
+                <div className="p-3 bg-muted/50 rounded-lg space-y-2">
+                  <div>
+                    <p className="text-sm font-medium">允许网页调用同步</p>
+                    <p className="text-xs text-muted-foreground">
+                      默认只放行官网和本机页面。其它网站要先加到这里并刷新，才能读取登录状态或保存草稿。
+                    </p>
+                  </div>
+                  {extraOrigins.length > 0 && (
+                    <div className="space-y-1">
+                      {extraOrigins.map((origin) => (
+                        <div key={origin} className="flex items-center gap-2 text-xs">
+                          <code className="flex-1 truncate bg-background px-1.5 py-1 rounded">{origin}</code>
+                          <button
+                            onClick={() => saveExtraOrigins(extraOrigins.filter((item) => item !== origin))}
+                            className="p-1 text-muted-foreground hover:text-foreground"
+                            aria-label={`移除 ${origin}`}
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  <div className="flex gap-1.5">
+                    <input
+                      type="text"
+                      value={originInput}
+                      onChange={(e) => setOriginInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') void addTrustedOrigin(originInput)
+                      }}
+                      placeholder="https://example.com"
+                      className="flex-1 bg-background p-1.5 rounded border border-border text-xs font-mono focus:outline-none focus:ring-1 focus:ring-primary"
+                    />
+                    <button
+                      onClick={() => void addTrustedOrigin(originInput)}
+                      className="px-2 rounded bg-background border border-border text-xs"
+                    >
+                      添加
+                    </button>
+                  </div>
+                  <button
+                    onClick={() => void trustCurrentTab()}
+                    className="text-xs text-primary hover:underline"
+                  >
+                    信任当前网站
                   </button>
                 </div>
               </div>

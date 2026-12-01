@@ -9,6 +9,7 @@ import { WebSocketServer, WebSocket } from 'ws'
 import http from 'http'
 import type { RequestMessage, ResponseMessage } from './types.js'
 import { resolveToken, runBrowserPairing } from './config.js'
+import { closeServers, listenLoopback } from './loopback.js'
 
 // WebSocket 状态常量 (readyState: 1 = OPEN)
 const WS_OPEN = WebSocket.OPEN
@@ -22,9 +23,11 @@ interface PrimaryStatus {
 }
 
 export class ExtensionBridge {
-  private wss: any = null
+  private wss: WebSocketServer | null = null
+  private wsHttpServers: http.Server[] = []
+  private httpServers: http.Server[] = []
   private httpServer: http.Server | null = null
-  private client: any = null
+  private client: WebSocket | null = null
   private isServerMode = false
   private pendingRequests = new Map<string, {
     resolve: (value: unknown) => void
@@ -112,123 +115,155 @@ export class ExtensionBridge {
   /**
    * 启动 WebSocket 服务器 + HTTP API
    */
-  private startServer(): Promise<void> {
-    return new Promise((resolve, reject) => {
-      try {
-        this.wss = new WebSocketServer({ port: this.port })
-
-        this.wss.on('listening', () => {
-          if (!this.silent) console.error(`[Bridge] WebSocket server listening on port ${this.port}`)
-          // WebSocket 启动成功后，启动 HTTP API
-          this.startHttpApi()
-            .then(resolve)
-            .catch(reject)
-        })
-
-        this.wss.on('connection', (ws: any) => {
-          if (!this.silent) console.error('[Bridge] Extension connected')
-          // 若存在旧半死连接，先强制关闭避免僵尸句柄残留
-          if (this.client && this.client !== ws) {
-            try {
-              this.client.terminate()
-            } catch {
-              // ignore
-            }
-          }
-          this.client = ws
-          this.missedHeartbeats = 0
-          this.startHeartbeat()
-
-          // 通知等待连接的 Promise
-          for (const resolver of this.connectionResolvers) {
-            resolver()
-          }
-          this.connectionResolvers = []
-
-          ws.on('message', (data: any) => {
-            this.handleMessage(data.toString())
-          })
-
-          ws.on('close', () => {
-            if (this.client === ws) {
-              if (!this.silent) console.error('[Bridge] Extension disconnected')
-              this.client = null
-              this.stopHeartbeat()
-            }
-          })
-
-          ws.on('error', (error: Error) => {
-            if (!this.silent) console.error('[Bridge] WebSocket error:', error)
-          })
-        })
-
-        this.wss.on('error', (error: Error) => {
-          reject(error)
-        })
-      } catch (error) {
-        reject(error)
-      }
+  private async startServer(): Promise<void> {
+    this.wss = new WebSocketServer({ noServer: true })
+    this.wss.on('connection', (ws) => {
+      this.onSocket(ws)
     })
+
+    try {
+      this.wsHttpServers = await listenLoopback(() => {
+        const server = http.createServer()
+        server.on('upgrade', (req, socket, head) => {
+          this.wss?.handleUpgrade(req, socket, head, (ws) => {
+            this.wss?.emit('connection', ws, req)
+          })
+        })
+        return server
+      }, this.port)
+    } catch (error) {
+      this.wss.close()
+      this.wss = null
+      throw error
+    }
+
+    if (!this.silent) console.error(`[Bridge] WebSocket server listening on loopback port ${this.port}`)
+
+    try {
+      await this.startHttpApi()
+    } catch (error) {
+      closeServers(this.wsHttpServers)
+      this.wsHttpServers = []
+      this.wss.close()
+      this.wss = null
+      throw error
+    }
   }
 
   /**
-   * 启动 HTTP API 服务器（供其他 MCP 实例调用）
+   * 未通过 token 握手的连接不能成为扩展客户端，避免抢占通道。
    */
-  private startHttpApi(): Promise<void> {
-    return new Promise((resolve, reject) => {
-      this.httpServer = http.createServer(async (req, res) => {
-        // CORS headers
-        res.setHeader('Access-Control-Allow-Origin', '*')
-        res.setHeader('Access-Control-Allow-Methods', 'POST, GET, OPTIONS')
-        res.setHeader('Access-Control-Allow-Headers', 'Content-Type')
+  private onSocket(ws: WebSocket): void {
+    const authTimer = setTimeout(() => {
+      if (this.client !== ws) {
+        try { ws.close(1008, 'auth timeout') } catch { /* ignore */ }
+      }
+    }, 5000)
 
-        if (req.method === 'OPTIONS') {
-          res.writeHead(200)
-          res.end()
-          return
-        }
-
-        if (req.method === 'GET' && req.url === '/status') {
-          res.writeHead(200, { 'Content-Type': 'application/json' })
-          res.end(JSON.stringify({
-            connected: this.isConnected(),
-            mode: 'primary',
-            pid: process.pid,
-            startedAt: this.startedAt,
-            uptimeMs: Date.now() - this.startedAt,
-          }))
-          return
-        }
-
-        if (req.method === 'POST' && req.url === '/request') {
-          let body = ''
-          req.on('data', chunk => body += chunk)
-          req.on('end', async () => {
-            try {
-              const { method, params } = JSON.parse(body)
-              const result = await this.requestInternal(method, params)
-              res.writeHead(200, { 'Content-Type': 'application/json' })
-              res.end(JSON.stringify({ result }))
-            } catch (error) {
-              res.writeHead(500, { 'Content-Type': 'application/json' })
-              res.end(JSON.stringify({ error: (error as Error).message }))
-            }
-          })
-          return
-        }
-
-        res.writeHead(404)
-        res.end('Not found')
-      })
-
-      const httpPort = this.port + 1
-      this.httpServer.listen(httpPort, () => {
-        if (!this.silent) console.error(`[Bridge] HTTP API listening on port ${httpPort}`)
-        resolve()
-      })
-
-      this.httpServer.on('error', reject)
+    ws.on('message', (data) => {
+      if (this.client !== ws) {
+        clearTimeout(authTimer)
+        this.tryAuthenticate(ws, data.toString())
+        return
+      }
+      this.handleMessage(data.toString())
     })
+
+    ws.on('close', () => {
+      clearTimeout(authTimer)
+      if (this.client === ws) {
+        if (!this.silent) console.error('[Bridge] Extension disconnected')
+        this.client = null
+        this.stopHeartbeat()
+      }
+    })
+
+    ws.on('error', (error: Error) => {
+      if (!this.silent) console.error('[Bridge] WebSocket error:', error)
+    })
+  }
+
+  private tryAuthenticate(ws: WebSocket, raw: string): void {
+    let message: { id?: string; method?: string; token?: string }
+    try {
+      message = JSON.parse(raw) as { id?: string; method?: string; token?: string }
+    } catch {
+      ws.close(1008, 'unauthorized')
+      return
+    }
+
+    const expected = this.getEffectiveToken()
+    const token = (message.token || '').trim()
+    if (message.method !== 'auth' || !expected || token !== expected) {
+      ws.close(1008, 'unauthorized')
+      return
+    }
+
+    if (this.client && this.client !== ws) {
+      try { this.client.terminate() } catch { /* ignore */ }
+    }
+    this.client = ws
+    this.missedHeartbeats = 0
+    this.startHeartbeat()
+    for (const resolver of this.connectionResolvers) resolver()
+    this.connectionResolvers = []
+    if (!this.silent) console.error('[Bridge] Extension authenticated')
+    ws.send(JSON.stringify({ id: message.id || 'auth', result: { ok: true } }))
+  }
+
+  /**
+   * 启动 HTTP API 服务器（供其他本机 MCP 实例调用）
+   */
+  private async startHttpApi(): Promise<void> {
+    const httpPort = this.port + 1
+    this.httpServers = await listenLoopback(
+      () => http.createServer((req, res) => { this.handleHttp(req, res) }),
+      httpPort,
+    )
+    this.httpServer = this.httpServers[0] || null
+    if (!this.silent) console.error(`[Bridge] HTTP API listening on loopback port ${httpPort}`)
+  }
+
+  private handleHttp(req: http.IncomingMessage, res: http.ServerResponse): void {
+    if (req.method === 'GET' && req.url === '/status') {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({
+        connected: this.isConnected(),
+        mode: 'primary',
+        pid: process.pid,
+        startedAt: this.startedAt,
+        uptimeMs: Date.now() - this.startedAt,
+      }))
+      return
+    }
+
+    if (req.method === 'POST' && req.url === '/request') {
+      const expected = this.getEffectiveToken()
+      const headerToken = String(req.headers['x-wechatsync-token'] || '')
+      if (!expected || headerToken !== expected) {
+        res.writeHead(401, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: 'Unauthorized' }))
+        return
+      }
+
+      let body = ''
+      req.on('data', chunk => body += chunk)
+      req.on('end', async () => {
+        try {
+          const { method, params } = JSON.parse(body)
+          const result = await this.requestInternal(method, params)
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ result }))
+        } catch (error) {
+          res.writeHead(500, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ error: (error as Error).message }))
+        }
+      })
+      return
+    }
+
+    res.writeHead(404)
+    res.end('Not found')
   }
 
   /**
@@ -250,10 +285,11 @@ export class ExtensionBridge {
       this.wss.close()
       this.wss = null
     }
-    if (this.httpServer) {
-      this.httpServer.close()
-      this.httpServer = null
-    }
+    closeServers(this.wsHttpServers)
+    closeServers(this.httpServers)
+    this.wsHttpServers = []
+    this.httpServers = []
+    this.httpServer = null
   }
 
   /**
@@ -444,7 +480,7 @@ export class ExtensionBridge {
   private async checkPrimaryHealth(): Promise<PrimaryStatus> {
     return new Promise((resolve) => {
       const options = {
-        hostname: 'localhost',
+        hostname: '127.0.0.1',
         port: this.port + 1,
         path: '/status',
         method: 'GET',
@@ -615,13 +651,14 @@ export class ExtensionBridge {
     return new Promise((resolve, reject) => {
       const data = JSON.stringify({ method, params })
       const options = {
-        hostname: 'localhost',
+        hostname: '127.0.0.1',
         port: this.port + 1,
         path: '/request',
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'Content-Length': Buffer.byteLength(data)
+          'Content-Length': Buffer.byteLength(data),
+          'X-Wechatsync-Token': this.getEffectiveToken(),
         }
       }
 

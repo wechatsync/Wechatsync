@@ -2,10 +2,10 @@
  * API 兼容层 - 提供 $syncer/$poster API（兼容旧版插件）
  *
  * 旧版 API:
- * - $syncer.getAccounts(cb) - 获取已登录平台
- * - $syncer.addTask(task, statusHandler, cb) - 添加同步任务
- * - $syncer.uploadImage(data, cb) - 上传图片（实际调用 magicCall）
- * - $syncer.magicCall(data, cb) - 魔术调用
+ * - $syncer.getAccounts(cb) - 获取已登录平台（仅可信来源）
+ * - $syncer.addTask(task, statusHandler, cb) - 添加同步任务（仅可信来源）
+ * - $syncer.uploadImage(data, cb) - 上传图片（仅可信来源）
+ * - $syncer.magicCall(data, cb) - 只保留 uploadImage，其它方法名拒绝
  * - $syncer.updateDriver(data, cb) - 更新驱动（敏感API，仅白名单）
  * - $syncer.startInspect(handler, cb) - 开始检查（敏感API，仅白名单）
  *
@@ -14,10 +14,11 @@
 
 import { htmlToMarkdownNative } from '@wechatsync/core'
 import { createLogger } from '../lib/logger'
+import { isTrustedWebOrigin } from '../lib/trusted-origins'
 
 const logger = createLogger('Wechatsync')
 
-// 敏感 API 白名单（仅 updateDriver 和 startInspect 需要检查）
+// 旧版驱动热更新只留给官方站点和本机调试页
 const SENSITIVE_API_WHITELIST = [
   'https://www.wechatsync.com',
   'https://developer.wechatsync.com',
@@ -49,7 +50,7 @@ let currentAccounts: AccountStatus[] = [];
  */
 function sendToWindow(msg: Record<string, unknown>) {
   msg.callReturn = true;
-  window.postMessage(JSON.stringify(msg), '*');
+  window.postMessage(JSON.stringify(msg), location.origin);
 }
 
 /**
@@ -59,7 +60,7 @@ function sendTaskUpdate(task: Record<string, unknown>) {
   window.postMessage(JSON.stringify({
     method: 'taskUpdate',
     task,
-  }), '*');
+  }), location.origin);
 }
 
 /**
@@ -69,7 +70,7 @@ function sendConsoleLog(args: unknown) {
   window.postMessage(JSON.stringify({
     method: 'consoleLog',
     args,
-  }), '*');
+  }), location.origin);
 }
 
 /**
@@ -147,10 +148,14 @@ chrome.runtime.onMessage.addListener((message, _sender, _sendResponse) => {
  */
 window.addEventListener('message', async (evt) => {
   try {
+    // 只接受本窗口自己的脚本。iframe 用 parent.postMessage 时 source 不是本窗口。
+    if (evt.source !== window || evt.origin !== location.origin) return;
+    if (!(await isTrustedWebOrigin(evt.origin))) return;
+
     const action = JSON.parse(evt.data);
     if (!action.method) return;
 
-    // getAccounts - 获取已登录平台（任何页面可调用）
+    // getAccounts - 获取已登录平台（仅可信来源）
     if (action.method === 'getAccounts') {
       chrome.runtime.sendMessage({ type: 'CHECK_ALL_AUTH' }, (resp) => {
         if (chrome.runtime.lastError) {
@@ -177,7 +182,7 @@ window.addEventListener('message', async (evt) => {
       });
     }
 
-    // addTask - 添加同步任务（任何页面可调用）
+    // addTask - 添加同步任务（仅可信来源）
     if (action.method === 'addTask') {
       const { task } = action;
       const { post, accounts } = task;
@@ -230,7 +235,7 @@ window.addEventListener('message', async (evt) => {
       });
     }
 
-    // magicCall - 魔术调用（任何页面可调用）
+    // magicCall - 仅允许上传图片
     if (action.method === 'magicCall') {
       const { methodName, data } = action;
 
@@ -250,17 +255,8 @@ window.addEventListener('message', async (evt) => {
           sendToWindow({ eventID: action.eventID, result: resp });
         });
       } else {
-        // 其他 magicCall 方法
-        chrome.runtime.sendMessage({
-          type: 'MAGIC_CALL',
-          payload: { methodName, data },
-        }, (resp) => {
-          if (chrome.runtime.lastError) {
-            sendToWindow({ eventID: action.eventID, result: { error: chrome.runtime.lastError.message } });
-            return;
-          }
-          sendToWindow({ eventID: action.eventID, result: resp });
-        });
+        // 网页侧不能按名字调用适配器上的任意方法
+        sendToWindow({ eventID: action.eventID, result: { error: 'Method not allowed' } });
       }
     }
 
@@ -301,12 +297,15 @@ function injectAPI() {
   }, 50);
 }
 
-// 页面加载后注入
-if (document.readyState === 'loading') {
-  document.addEventListener('DOMContentLoaded', injectAPI);
-} else {
-  injectAPI();
-}
+// 只在可信来源注入页面 API。不可信页面即使自己构造 postMessage 也会被上面的校验丢掉。
+void isTrustedWebOrigin(location.origin).then((allowed) => {
+  if (!allowed) return;
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', injectAPI);
+  } else {
+    injectAPI();
+  }
+});
 
 /**
  * 本机 CLI / MCP 一键配对页握手（仅顶层窗口 http://127.0.0.1:<port>/pair 激活）
