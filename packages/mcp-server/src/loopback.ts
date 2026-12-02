@@ -50,6 +50,20 @@ export function listenLoopback(
   })
 }
 
+export function listenHost(
+  createServer: () => http.Server,
+  port: number,
+  host: string,
+): Promise<http.Server[]> {
+  return new Promise((resolve, reject) => {
+    const server = createServer()
+    server.once('error', reject)
+    server.listen(port, host, () => {
+      resolve([server])
+    })
+  })
+}
+
 export function closeServers(servers: http.Server[]): void {
   for (const server of servers) {
     try {

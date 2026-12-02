@@ -9,7 +9,7 @@ import { WebSocketServer, WebSocket } from 'ws'
 import http from 'http'
 import type { RequestMessage, ResponseMessage } from './types.js'
 import { resolveToken, runBrowserPairing } from './config.js'
-import { closeServers, listenLoopback } from './loopback.js'
+import { closeServers, listenHost, listenLoopback } from './loopback.js'
 
 // WebSocket 状态常量 (readyState: 1 = OPEN)
 const WS_OPEN = WebSocket.OPEN
@@ -121,23 +121,34 @@ export class ExtensionBridge {
       this.onSocket(ws)
     })
 
-    try {
-      this.wsHttpServers = await listenLoopback(() => {
-        const server = http.createServer()
-        server.on('upgrade', (req, socket, head) => {
-          this.wss?.handleUpgrade(req, socket, head, (ws) => {
-            this.wss?.emit('connection', ws, req)
-          })
+    const wsHost = process.env.SYNC_WS_HOST?.trim()
+    const createWsHttpServer = () => {
+      const server = http.createServer()
+      server.on('upgrade', (req, socket, head) => {
+        this.wss?.handleUpgrade(req, socket, head, (ws) => {
+          this.wss?.emit('connection', ws, req)
         })
-        return server
-      }, this.port)
+      })
+      return server
+    }
+
+    try {
+      this.wsHttpServers = wsHost
+        ? await listenHost(createWsHttpServer, this.port, wsHost)
+        : await listenLoopback(createWsHttpServer, this.port)
     } catch (error) {
       this.wss.close()
       this.wss = null
       throw error
     }
 
-    if (!this.silent) console.error(`[Bridge] WebSocket server listening on loopback port ${this.port}`)
+    if (!this.silent) {
+      console.error(
+        wsHost
+          ? `[Bridge] WebSocket server listening on ${wsHost}:${this.port}`
+          : `[Bridge] WebSocket server listening on loopback port ${this.port}`
+      )
+    }
 
     try {
       await this.startHttpApi()
