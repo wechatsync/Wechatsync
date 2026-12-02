@@ -117,14 +117,21 @@ export class ExtensionBridge {
    */
   private async startServer(): Promise<void> {
     this.wss = new WebSocketServer({ noServer: true })
-    this.wss.on('connection', (ws) => {
-      this.onSocket(ws)
+    this.wss.on('connection', (ws: WebSocket, req: http.IncomingMessage) => {
+      this.onSocket(ws, req)
     })
 
     const wsHost = process.env.SYNC_WS_HOST?.trim()
     const createWsHttpServer = () => {
       const server = http.createServer()
       server.on('upgrade', (req, socket, head) => {
+        const origin = req.headers.origin
+        // 拒绝来自普通网页的跨站 WebSocket 连接（仅放行无 Origin 的本机进程或 chrome-extension://）
+        if (origin && !/^chrome-extension:\/\/[a-z]{32}$/i.test(origin)) {
+          socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
+          socket.destroy()
+          return
+        }
         this.wss?.handleUpgrade(req, socket, head, (ws) => {
           this.wss?.emit('connection', ws, req)
         })
@@ -161,19 +168,60 @@ export class ExtensionBridge {
     }
   }
 
+  private isLoopbackLegacyExtension(req?: http.IncomingMessage): boolean {
+    if (!req || process.env.SYNC_WS_HOST?.trim()) return false
+    const origin = req.headers.origin
+    if (typeof origin !== 'string' || !/^chrome-extension:\/\/[a-z]{32}$/i.test(origin)) {
+      return false
+    }
+    const addr = req.socket?.remoteAddress || ''
+    return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1'
+  }
+
+  private activateClient(ws: WebSocket, legacy = false): void {
+    if (this.client && this.client !== ws) {
+      try { this.client.terminate() } catch { /* ignore */ }
+    }
+    this.client = ws
+    this.missedHeartbeats = 0
+    this.startHeartbeat()
+    for (const resolver of this.connectionResolvers) resolver()
+    this.connectionResolvers = []
+    if (!this.silent) {
+      console.error(legacy ? '[Bridge] Legacy extension connected (loopback compat)' : '[Bridge] Extension authenticated')
+    }
+  }
+
   /**
-   * 未通过 token 握手的连接不能成为扩展客户端，避免抢占通道。
+   * 优先要求 token 握手；对本机回环的旧版 Chrome 扩展（<= v2.0.10）在无活跃连接时提供 300ms 兼容降级。
    */
-  private onSocket(ws: WebSocket): void {
+  private onSocket(ws: WebSocket, req?: http.IncomingMessage): void {
+    const canLegacyFallback = this.isLoopbackLegacyExtension(req)
+    let legacyTimer: NodeJS.Timeout | null = null
+
     const authTimer = setTimeout(() => {
       if (this.client !== ws) {
         try { ws.close(1008, 'auth timeout') } catch { /* ignore */ }
       }
     }, 5000)
 
+    if (canLegacyFallback) {
+      legacyTimer = setTimeout(() => {
+        legacyTimer = null
+        if (ws.readyState === WS_OPEN && !this.client) {
+          clearTimeout(authTimer)
+          this.activateClient(ws, true)
+        }
+      }, 300)
+    }
+
     ws.on('message', (data) => {
       if (this.client !== ws) {
         clearTimeout(authTimer)
+        if (legacyTimer) {
+          clearTimeout(legacyTimer)
+          legacyTimer = null
+        }
         this.tryAuthenticate(ws, data.toString())
         return
       }
@@ -182,6 +230,10 @@ export class ExtensionBridge {
 
     ws.on('close', () => {
       clearTimeout(authTimer)
+      if (legacyTimer) {
+        clearTimeout(legacyTimer)
+        legacyTimer = null
+      }
       if (this.client === ws) {
         if (!this.silent) console.error('[Bridge] Extension disconnected')
         this.client = null
@@ -210,15 +262,7 @@ export class ExtensionBridge {
       return
     }
 
-    if (this.client && this.client !== ws) {
-      try { this.client.terminate() } catch { /* ignore */ }
-    }
-    this.client = ws
-    this.missedHeartbeats = 0
-    this.startHeartbeat()
-    for (const resolver of this.connectionResolvers) resolver()
-    this.connectionResolvers = []
-    if (!this.silent) console.error('[Bridge] Extension authenticated')
+    this.activateClient(ws, false)
     ws.send(JSON.stringify({ id: message.id || 'auth', result: { ok: true } }))
   }
 

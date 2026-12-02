@@ -149,3 +149,29 @@ test('stopping the bridge rejects pending requests', async () => {
 
   await assert.rejects(pending, /Bridge stopped before the request completed/)
 })
+
+test('rejects web page websocket origins and allows legacy extension loopback fallback', async () => {
+  const port = TEST_PORT + 14
+  const bridge = new ExtensionBridge(port, { silent: true })
+  await bridge.start()
+
+  try {
+    // 1. 普通网页 Origin 必须在 upgrade 阶段被 403 拒绝
+    const webWs = new WebSocket(`ws://127.0.0.1:${port}`, {
+      headers: { Origin: 'https://evil.example' },
+    })
+    const err = await new Promise((resolve) => webWs.once('error', resolve))
+    assert.match(err.message, /403/)
+
+    // 2. 旧版扩展（chrome-extension:// + 本机回环）无 auth 握手时 300ms 后兼容接入
+    const legacyWs = new WebSocket(`ws://127.0.0.1:${port}`, {
+      headers: { Origin: 'chrome-extension://hchobocdmclopcbnibdnoafilagadion' },
+    })
+    await waitForOpen(legacyWs)
+    await new Promise((resolve) => setTimeout(resolve, 360))
+    assert.equal(bridge.isConnected(), true)
+    legacyWs.close()
+  } finally {
+    bridge.stop()
+  }
+})
