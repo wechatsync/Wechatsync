@@ -11,7 +11,9 @@ import {
   ListToolsRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js'
 import express, { type Request, type Response } from 'express'
+import http from 'http'
 import { ExtensionBridge } from './ws-bridge.js'
+import { listenLoopback } from './loopback.js'
 import type { PlatformInfo, SyncResult } from './types.js'
 
 export class SyncAssistantMcpServer {
@@ -258,11 +260,10 @@ export class SyncAssistantMcpServer {
     await this.bridge.start()
 
     // 启动 HTTP 服务器（Claude Code 连接）
-    this.app.listen(this.httpPort, () => {
-      console.error(`[MCP] Sync Assistant MCP Server started`)
-      console.error(`[MCP] HTTP Server: http://localhost:${this.httpPort}`)
-      console.error(`[MCP] Claude Code: http://localhost:${this.httpPort}/sse`)
-      console.error(`[MCP] Extension WS: ws://localhost:9527`)
-    })
+    await listenLoopback(() => http.createServer(this.app), this.httpPort)
+    console.error(`[MCP] Sync Assistant MCP Server started`)
+    console.error(`[MCP] HTTP Server: http://127.0.0.1:${this.httpPort}`)
+    console.error(`[MCP] Claude Code: http://127.0.0.1:${this.httpPort}/sse`)
+    console.error(`[MCP] Extension WS: ws://127.0.0.1:9527`)
   }
 }

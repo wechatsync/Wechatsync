@@ -15,9 +15,11 @@ import {
   ListToolsRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js'
 import express, { type Request, type Response } from 'express'
+import http from 'http'
 import fs from 'fs'
 import path from 'path'
 import { ExtensionBridge } from './ws-bridge.js'
+import { listenLoopback } from './loopback.js'
 import {
   resolveArticleLocalImages,
   splitPlatformsByPreflight,
@@ -454,11 +456,18 @@ async function startHttpMode() {
     res.json({ name: 'Sync Assistant MCP Server', version: '1.2.0', extensionConnected: bridge.isConnected() })
   })
 
-  app.listen(HTTP_PORT, httpHost, () => {
+  if (process.env.SYNC_HTTP_HOST) {
+    app.listen(HTTP_PORT, httpHost, () => {
+      console.error('[MCP] Sync Assistant started (Streamable HTTP mode, multi-session)')
+      console.error(`[MCP] HTTP Server: http://${httpHost}:${HTTP_PORT}/mcp`)
+      console.error(`[MCP] Extension WebSocket: ws://localhost:${WS_PORT}`)
+    })
+  } else {
+    await listenLoopback(() => http.createServer(app), HTTP_PORT)
     console.error('[MCP] Sync Assistant started (Streamable HTTP mode, multi-session)')
-    console.error(`[MCP] HTTP Server: http://${httpHost}:${HTTP_PORT}/mcp`)
+    console.error(`[MCP] HTTP Server: http://127.0.0.1:${HTTP_PORT}/mcp`)
     console.error(`[MCP] Extension WebSocket: ws://localhost:${WS_PORT}`)
-  })
+  }
 }
 
 /**
@@ -510,12 +519,11 @@ async function startSSEMode() {
     })
   })
 
-  app.listen(HTTP_PORT, () => {
-    console.error('[MCP] Sync Assistant started (SSE mode)')
-    console.error(`[MCP] HTTP Server: http://localhost:${HTTP_PORT}`)
-    console.error(`[MCP] Claude Code: http://localhost:${HTTP_PORT}/sse`)
-    console.error(`[MCP] Extension WebSocket: ws://localhost:${WS_PORT}`)
-  })
+  await listenLoopback(() => http.createServer(app), HTTP_PORT)
+  console.error('[MCP] Sync Assistant started (SSE mode)')
+  console.error(`[MCP] HTTP Server: http://127.0.0.1:${HTTP_PORT}`)
+  console.error(`[MCP] Claude Code: http://127.0.0.1:${HTTP_PORT}/sse`)
+  console.error(`[MCP] Extension WebSocket: ws://localhost:${WS_PORT}`)
 }
 
 // 启动

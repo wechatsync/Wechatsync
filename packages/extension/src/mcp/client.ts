@@ -73,6 +73,19 @@ class McpClient {
   setToken(token: string): void {
     this.token = token
     logger.debug('Token set')
+    this.sendAuth()
+  }
+
+  /**
+   * 连接后先证明自己持有配对 token，服务器才把这条连接当成扩展。
+   */
+  private sendAuth(): void {
+    if (!this.token || this.ws?.readyState !== WebSocket.OPEN) return
+    this.ws.send(JSON.stringify({
+      id: 'auth',
+      method: 'auth',
+      token: this.token,
+    }))
   }
 
   /**
@@ -131,6 +144,7 @@ class McpClient {
           clearTimeout(this.reconnectTimer)
           this.reconnectTimer = null
         }
+        this.sendAuth()
       }
 
       this.ws.onmessage = (event) => {
@@ -263,6 +277,7 @@ class McpClient {
   private async handleMessage(data: string): Promise<void> {
     try {
       const message: RequestMessage = JSON.parse(data)
+      if (!message.method) return
       logger.debug('Received:', message.method)
 
       let result: unknown
