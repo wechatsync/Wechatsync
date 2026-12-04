@@ -297,8 +297,12 @@ interface ParsedContent {
   format: 'markdown' | 'html'
   /** 从 HTML meta 提取的封面图 */
   cover?: string
-  /** 从 HTML meta 提取的摘要 */
+  /** 从 HTML meta / Markdown front matter 提取的摘要 */
   summary?: string
+  /** 从 Markdown front matter 提取的标签 */
+  tags?: string[]
+  /** 从 Markdown front matter 提取的分类（逗号分隔） */
+  category?: string
 }
 
 /**
@@ -328,6 +332,9 @@ function parseFileContent(filePath: string): ParsedContent {
 function parseMarkdown(content: string): ParsedContent {
   let title: string | null = null
   let body = content
+  let summary: string | undefined
+  let tags: string[] | undefined
+  let category: string | undefined
 
   // 1. 尝试从 YAML front matter 提取
   const yamlMatch = content.match(/^---\s*\n([\s\S]*?)\n---\s*\n/)
@@ -337,6 +344,35 @@ function parseMarkdown(content: string): ParsedContent {
     if (titleMatch) {
       title = titleMatch[1].trim()
     }
+
+    // 摘要：summary / description / brief_content
+    const summaryMatch = frontMatter.match(/^(?:summary|description|brief_content):\s*["']?(.+?)["']?\s*$/m)
+    if (summaryMatch) {
+      summary = summaryMatch[1].trim()
+    }
+
+    // 标签：支持 tags: [a, b] 与 tags: a, b
+    const tagsMatch = frontMatter.match(/^tags:\s*(.+)$/m)
+    if (tagsMatch) {
+      const raw = tagsMatch[1].trim().replace(/^\[|\]$/g, '')
+      const list = raw
+        .split(',')
+        .map((t) => t.trim().replace(/^["']|["']$/g, ''))
+        .filter(Boolean)
+      if (list.length > 0) tags = list
+    }
+
+    // 分类：categories / category
+    const categoryMatch = frontMatter.match(/^(?:categories|category):\s*(.+)$/m)
+    if (categoryMatch) {
+      const raw = categoryMatch[1].trim().replace(/^\[|\]$/g, '')
+      category = raw
+        .split(',')
+        .map((t) => t.trim().replace(/^["']|["']$/g, ''))
+        .filter(Boolean)
+        .join(',')
+    }
+
     // 移除 front matter
     body = content.slice(yamlMatch[0].length)
   }
@@ -363,6 +399,9 @@ function parseMarkdown(content: string): ParsedContent {
     title,
     content: body,
     format: 'markdown',
+    summary,
+    tags,
+    category,
   }
 }
 
@@ -703,6 +742,9 @@ program
   .option('-p, --platforms <platforms>', '目标平台，逗号分隔', 'zhihu,juejin')
   .option('-t, --title <title>', '文章标题（默认从文件提取）')
   .option('--cover <url>', '封面图 URL 或本地路径')
+  .option('--summary <text>', '文章摘要（不传则取 front matter summary，再回退到正文首段）')
+  .option('--tags <tags>', '标签，逗号分隔（不传则取 front matter tags）')
+  .option('--category <categories>', '分类，逗号分隔（不传则取 front matter categories）')
   .option('--dry-run', '仅显示将要执行的操作，不实际同步')
   .option('--json', '输出结构化 JSON 结果（供 AI Agent 调用）')
   .action(async (file: string, options) => {
@@ -776,6 +818,13 @@ program
     }
 
     const platforms = options.platforms.split(',').map((p: string) => p.trim().toLowerCase()).filter(Boolean)
+
+    // 摘要 / 标签 / 分类：命令行优先，其次 front matter，最后由适配器决定回退
+    const summary = (options.summary as string | undefined) || parsed.summary
+    const tags = options.tags
+      ? (options.tags as string).split(',').map((t: string) => t.trim()).filter(Boolean)
+      : parsed.tags
+    const category = (options.category as string | undefined) || parsed.category
 
     // 准备内容
     const markdown = parsed.format === 'markdown' ? parsed.content : undefined
@@ -931,6 +980,9 @@ program
           markdown: processedMarkdown,
           content: processedHtml,
           cover,
+          summary,
+          tags,
+          category,
         },
       })
 

@@ -342,6 +342,9 @@ class McpClient {
           content?: string
           markdown?: string
           cover?: string
+          summary?: string
+          tags?: string[]
+          category?: string
         }
 
         if (!platforms?.length) throw new Error('Missing platforms parameter')
@@ -370,6 +373,9 @@ class McpClient {
           html: htmlContent,
           markdown: markdown,
           cover: articleData.cover,
+          summary: articleData.summary,
+          tags: articleData.tags,
+          category: articleData.category,
         }
 
         // 使用 sync-service 进行同步（支持 DSL 平台 + CMS 账户、历史记录、状态保存）

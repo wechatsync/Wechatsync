@@ -20,7 +20,7 @@ export class CSDNAdapter extends CodeAdapter {
     name: 'CSDN',
     icon: 'https://g.csdnimg.cn/static/logo/favicon32.ico',
     homepage: 'https://editor.csdn.net/md/',
-    capabilities: ['article', 'draft', 'image_upload'],
+    capabilities: ['article', 'draft', 'image_upload', 'tags', 'cover'],
   }
 
   /** 预处理配置: CSDN 使用 Markdown 格式 */
@@ -208,6 +208,31 @@ export class CSDNAdapter extends CodeAdapter {
       // Get HTML content (CSDN API needs both markdown and HTML)
       const htmlContent = article.html || ''
 
+      // 封面图上传：CSDN 的 cover_images 需要平台侧图片 URL，先走图床再填
+      let coverImages: string[] = []
+      if (article.cover) {
+        try {
+          logger.info('Uploading cover image...')
+          const coverRes = await this.uploadImageByUrl(article.cover)
+          if (coverRes?.url) {
+            coverImages = [coverRes.url]
+            logger.debug('Cover uploaded:', coverRes.url)
+          }
+        } catch (err) {
+          logger.warn('Cover upload failed, skipping cover:', (err as Error).message)
+        }
+      }
+
+      // 摘要：优先用显式传入的 summary，否则回退到正文首段（去掉 Markdown 标记），截断 256 字
+      const summary = this.buildSummary(article)
+
+      // 标签/分类：CSDN API 接受逗号分隔字符串
+      const tags = (article.tags || []).slice(0, 5).join(',')
+      const categories = article.category || ''
+
+      // 是否直接发布（默认仍只存草稿，保持向后兼容）
+      const publishNow = options?.draftOnly === false
+
       // Generate signature and save article
       const apiPath = '/blog-console-api/v3/mdeditor/saveArticle'
       const headers = await this.signRequest(apiPath)
@@ -224,21 +249,22 @@ export class CSDNAdapter extends CodeAdapter {
             content: htmlContent,
             readType: 'public',
             level: 0,
-            tags: '',
-            status: 2, // 草稿
-            categories: '',
+            tags,
+            status: publishNow ? 0 : 2, // 0=发布 2=草稿
+            categories,
             type: 'original',
             original_link: '',
             authorized_status: false,
             not_auto_saved: '1',
             source: 'pc_mdeditor',
-            cover_images: [],
-            cover_type: 1,
+            cover_images: coverImages,
+            cover_type: 1, // 1=单图封面（无封面时沿用 CSDN 默认）
             is_new: 1,
             vote_id: 0,
             resource_id: '',
-            pubStatus: 'draft',
+            pubStatus: publishNow ? 'publish' : 'draft',
             creator_activity_id: '',
+            Description: summary, // CSDN 摘要字段（注意首字母大写，≤256 字）
           }),
         }
       )
@@ -267,6 +293,30 @@ export class CSDNAdapter extends CodeAdapter {
     }).catch((error) => this.createResult(false, {
       error: (error as Error).message,
     }))
+  }
+
+  /**
+   * 生成 CSDN 摘要：优先用显式 summary，否则取正文首段
+   * CSDN 的 Description 字段上限 256 字
+   */
+  private buildSummary(article: Article): string {
+    const MAX = 256
+    const explicit = (article.summary || '').trim()
+    if (explicit) return explicit.slice(0, MAX)
+
+    const source = article.markdown || ''
+    const paragraphs = source
+      .replace(/```[\s\S]*?```/g, ' ')        // 去代码块
+      .replace(/^#{1,6}\s+/gm, '')             // 去标题标记
+      .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')   // 去图片
+      .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1') // 链接保留文字
+      .replace(/[*_`>~]/g, '')                 // 去强调/引用符号
+      .split(/\n\s*\n/)
+      .map((p) => p.replace(/\s+/g, ' ').trim())
+      .filter((p) => p.length > 0)
+
+    const first = paragraphs[0] || ''
+    return first.slice(0, MAX)
   }
 
   /**
