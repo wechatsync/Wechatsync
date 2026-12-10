@@ -10,20 +10,47 @@ const logger = createLogger('Sohu')
 
 /**
  * 搜狐号的图片描述不是 figcaption，而是图片后面的
- * `<span class="img-desc">`。把 data-caption / alt 写进这个节点，
- * 编辑器才会填进“点击添加图片描述”。
+ * `<span class="img-desc">`；同时图片所在段落必须带 `ql-align-center`，
+ * 否则解析器只会识别第一张图为图片块。
  */
 export function withSohuImageCaptions(content: string): string {
-  return content.replace(/<img\b([^>]*)>/gi, (tag, attrs: string) => {
+  function withCaption(imgTag: string) {
+    const attrs = imgTag.match(/<img\b([^>]*)>/i)?.[1] ?? ''
     const caption = attrs.match(/\sdata-caption="([^"]*)"/i)?.[1]
       ?? attrs.match(/\salt="([^"]*)"/i)?.[1]
       ?? ''
-    if (!caption) return tag
+    if (!caption) return { html: imgTag, caption: '' }
 
     const cleanAttrs = attrs.replace(/\sdata-caption="[^"]*"/i, '')
-    // Sohu 自己序列化时就是 <img ...><span class="img-desc">...</span></img>
-    return `<img${cleanAttrs}><span class="img-desc" style="font-size: 16px;">${caption.slice(0, 60)}</span></img>`
-  })
+    return {
+      caption,
+      html: `<img${cleanAttrs}><span class="img-desc" style="font-size: 16px;">${caption.slice(0, 60)}</span></img>`,
+    }
+  }
+
+  function withAlignCenter(attrs: string) {
+    const classMatch = attrs.match(/\bclass=(["'])(.*?)\1/i)
+    if (!classMatch) return `${attrs} class="ql-align-center"`
+    if (/\bql-align-center\b/.test(classMatch[2])) return attrs
+    return attrs.replace(classMatch[0], `class="${classMatch[2]} ql-align-center"`)
+  }
+
+  let result = content.replace(
+    /<p(\s[^>]*)?>\s*(<img\b[^>]*>)\s*<\/p>/gi,
+    (whole, attrs: string | undefined, imgTag: string) => {
+      const { html, caption } = withCaption(imgTag)
+      if (!caption) return whole
+      return `<p${withAlignCenter(attrs ?? '')}>${html}</p>`
+    }
+  )
+
+  // 不在 <p> 里的图片保持原来的包裹方式
+  result = result.replace(
+    /<img\b([^>]*)>(?!<span class="img-desc")/gi,
+    (tag) => withCaption(tag).html
+  )
+
+  return result
 }
 
 interface SohuAccountInfo {
