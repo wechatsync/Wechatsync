@@ -8,6 +8,23 @@ import { createLogger } from '../../lib/logger'
 
 const logger = createLogger('Sohu')
 
+/**
+ * 搜狐号的图片描述不是 figcaption，而是图片后面的
+ * `<span class="img-desc">`。把 data-caption / alt 写进这个节点，
+ * 编辑器才会填进“点击添加图片描述”。
+ */
+export function withSohuImageCaptions(content: string): string {
+  return content.replace(/<img\b([^>]*)>/gi, (tag, attrs: string) => {
+    const caption = attrs.match(/\sdata-caption="([^"]*)"/i)?.[1]
+      ?? attrs.match(/\salt="([^"]*)"/i)?.[1]
+      ?? ''
+    if (!caption) return tag
+
+    const cleanAttrs = attrs.replace(/\sdata-caption="[^"]*"/i, '')
+    return `<img${cleanAttrs}><span class="img-desc" style="font-size: 16px;">${caption.slice(0, 60)}</span>`
+  })
+}
+
 interface SohuAccountInfo {
   id: string
   nickName: string
@@ -38,6 +55,8 @@ export class SohuAdapter extends CodeAdapter {
   /** 预处理配置: 搜狐号使用 HTML 格式 */
   readonly preprocessConfig = {
     outputFormat: 'html' as const,
+    // 搜狐原生图片描述来自 data-caption，不能提前删掉 data-*
+    removeDataAttributes: false,
   }
 
   private accountInfo: SohuAccountInfo | null = null
@@ -167,6 +186,8 @@ export class SohuAdapter extends CodeAdapter {
           onProgress: options?.onImageProgress,
         }
       )
+
+      content = withSohuImageCaptions(content)
 
       // 4. 保存草稿 (v2 API - JSON 格式)
       const postData = {
