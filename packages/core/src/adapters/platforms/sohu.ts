@@ -21,7 +21,8 @@ export function withSohuImageCaptions(content: string): string {
     if (!caption) return tag
 
     const cleanAttrs = attrs.replace(/\sdata-caption="[^"]*"/i, '')
-    return `<img${cleanAttrs}><span class="img-desc" style="font-size: 16px;">${caption.slice(0, 60)}</span>`
+    // Sohu 自己序列化时就是 <img ...><span class="img-desc">...</span></img>
+    return `<img${cleanAttrs}><span class="img-desc" style="font-size: 16px;">${caption.slice(0, 60)}</span></img>`
   })
 }
 

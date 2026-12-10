@@ -7,7 +7,7 @@ describe('Sohu image captions', () => {
 
     expect(withSohuImageCaptions(html)).toBe(
       '<p><img src="https://example.com/a.jpg" alt="现场">'
-      + '<span class="img-desc" style="font-size: 16px;">图片说明</span></p>'
+      + '<span class="img-desc" style="font-size: 16px;">图片说明</span></img></p>'
     )
   })
 
