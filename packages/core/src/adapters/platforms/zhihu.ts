@@ -42,6 +42,9 @@ export class ZhihuAdapter extends CodeAdapter {
     removeEmptyLines: true,
     removeEmptyDivs: true,
     removeNestedEmptyContainers: true,
+    // 知乎原生图片注释存在 img 的 data-caption 上，不能在这里统一删掉 data-*；
+    // transformContent 会再清掉除 data-draft-* / data-caption 之外的属性
+    removeDataAttributes: false,
   }
 
   /** 知乎 API 需要的 Header 规则 */
@@ -209,14 +212,21 @@ export class ZhihuAdapter extends CodeAdapter {
         : '<figure>' + image + '</figure>'
     )
 
+    // 2.1 上面会给 img 再包一层 figure；如果原 HTML 已经有 figure/figcaption，
+    // 会产生嵌套 figure，这里解开但保留 figcaption
+    result = result.replace(
+      /<figure>\s*<figure>([\s\S]*?)<\/figure>\s*(<figcaption[\s\S]*?<\/figcaption>)?\s*<\/figure>/gi,
+      '<figure>$1$2</figure>'
+    )
+
     // 3. 代码块格式
     result = result.replace(
       /<pre><code class="language-(\w+)">/gi,
       '<pre lang="$1"><code>'
     )
 
-    // 4. 移除微信样式属性 (但保留知乎的 data-draft-* 属性)
-    result = result.replace(/\s*data-(?!draft)[a-z-]+="[^"]*"/gi, '')
+    // 4. 移除微信样式属性 (但保留知乎的 data-draft-* 与图片注释 data-caption)
+    result = result.replace(/\s*data-(?!(?:draft|caption))[a-z-]+="[^"]*"/gi, '')
     result = result.replace(/\s*style="[^"]*"/gi, '')
 
     return this.transformLatex(result)

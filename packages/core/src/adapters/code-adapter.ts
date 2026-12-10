@@ -28,6 +28,11 @@ import { parseMarkdownImages } from '../lib/markdown-images'
 
 const logger = createLogger('CodeAdapter')
 
+/** 原样保留 HTML 属性值，只转义会截断标签的双引号 */
+function escapeHtmlAttr(value: string) {
+  return value.replace(/"/g, '&quot;')
+}
+
 /**
  * 图片上传结果
  */
@@ -289,8 +294,16 @@ export abstract class CodeAdapter implements PlatformAdapter {
         // 根据格式构建替换内容
         let replacement: string
         if (type === 'html') {
-          // HTML 格式
+          // 上传后仍保留 alt / data-caption：知乎等平台的图片注释就存在 data-caption 上
+          const altMatch = full.match(/\salt=(?:"([^"]*)"|'([^']*)')/i)
+          const captionMatch = full.match(/\sdata-caption=(?:"([^"]*)"|'([^']*)')/i)
           replacement = `<img src="${uploadResult.url}"`
+          if (altMatch) {
+            replacement += ` alt="${escapeHtmlAttr(altMatch[1] ?? altMatch[2] ?? '')}"`
+          }
+          if (captionMatch) {
+            replacement += ` data-caption="${escapeHtmlAttr(captionMatch[1] ?? captionMatch[2] ?? '')}"`
+          }
           if (uploadResult.attrs) {
             for (const [key, value] of Object.entries(uploadResult.attrs)) {
               replacement += ` ${key}="${value}"`
