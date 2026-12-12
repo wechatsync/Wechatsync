@@ -309,10 +309,6 @@ pnpm build
 
 完整条款请参阅 [DISCLAIMER.md](DISCLAIMER.md) 及 [官网免责声明](https://www.wechatsync.com/disclaimer.html)。
 
-## Author
-
-**fun** · 独立开发者 · [GitHub](https://github.com/lljxx1) · [主页](https://fun0.netlify.app/about/)
-
 ## License
 
 GPL-3.0
