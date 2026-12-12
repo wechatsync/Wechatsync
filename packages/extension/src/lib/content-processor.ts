@@ -89,6 +89,16 @@ export function preprocessForPlatform(rawHtml: string, config: PreprocessConfig)
     processLazyImages(container)
   }
 
+  if (config.normalizeLists) {
+    normalizeLists(container, {
+      flattenListItemText: !!config.flattenListItemText,
+    })
+  }
+
+  if (config.linearizeTocLists) {
+    linearizeTocLists(container)
+  }
+
   if (config.removeEmptyElements) {
     removeEmptyElements(container)
   }
@@ -561,6 +571,364 @@ function processCodeBlocks(container: HTMLElement): void {
  */
 export function preprocessCodeBlocks(container: HTMLElement): void {
   processCodeBlocks(container)
+}
+
+interface ListNormalizeOptions {
+  flattenListItemText: boolean
+}
+
+function normalizeLists(container: HTMLElement, options: ListNormalizeOptions): void {
+  for (let i = 0; i < 5; i++) {
+    let changed = 0
+    const lists = Array.from(container.querySelectorAll('ul, ol'))
+
+    for (const list of lists) {
+      let previousLi: HTMLElement | null = null
+
+      for (const node of Array.from(list.childNodes)) {
+        if (node.nodeType === Node.TEXT_NODE) {
+          if (!node.textContent?.trim()) {
+            node.remove()
+            changed++
+          }
+          continue
+        }
+
+        if (node.nodeType !== Node.ELEMENT_NODE) continue
+
+        const el = node as HTMLElement
+        if (el.tagName === 'LI') {
+          normalizeListItem(el, options)
+          if (isEmptyListItem(el)) {
+            el.remove()
+            previousLi = null
+            changed++
+            continue
+          }
+          if (!hasDirectListItemContent(el) && hasDirectNestedList(el)) {
+            flattenNestedListsFromItem(el, list)
+            el.remove()
+            previousLi = null
+            changed++
+            continue
+          }
+          previousLi = el
+          continue
+        }
+
+        if (el.tagName === 'UL' || el.tagName === 'OL') {
+          if (previousLi && hasDirectListItemContent(previousLi)) {
+            previousLi.appendChild(el)
+          } else {
+            if (previousLi && isEmptyListItem(previousLi)) {
+              previousLi.remove()
+            }
+            flattenListIntoParent(el, list)
+            previousLi = null
+          }
+          changed++
+        }
+      }
+    }
+
+    if (changed === 0) break
+  }
+}
+
+function linearizeTocLists(container: HTMLElement): void {
+  const headings = Array.from(container.querySelectorAll('h1, h2, h3, h4, h5, h6, p, div, section'))
+    .filter((el) => normalizeText(el.textContent || '') === '文章目录')
+
+  for (const heading of headings) {
+    const tocList = findFollowingList(heading)
+    if (!tocList) continue
+
+    const tocEntries = collectTocEntries(tocList, 0)
+    const wrapper = buildTocList(tocEntries)
+
+    if (wrapper.childNodes.length > 0) {
+      tocList.replaceWith(wrapper)
+    }
+  }
+}
+
+function findFollowingList(start: Element): HTMLElement | null {
+  let current = start.nextElementSibling as HTMLElement | null
+
+  while (current) {
+    if (current.tagName === 'UL' || current.tagName === 'OL') return current
+
+    const directList = Array.from(current.children)
+      .find((child) => child.tagName === 'UL' || child.tagName === 'OL') as HTMLElement | undefined
+    if (directList) return directList
+
+    if (/^H[1-6]$/.test(current.tagName)) return null
+    if (normalizeText(current.textContent || '') && !current.querySelector('ul, ol')) return null
+
+    current = current.nextElementSibling as HTMLElement | null
+  }
+
+  return null
+}
+
+interface TocEntry {
+  text: string
+  depth: number
+}
+
+function collectTocEntries(list: Element, fallbackDepth: number): TocEntry[] {
+  const entries: TocEntry[] = []
+
+  for (const item of Array.from(list.children)) {
+    if (item.tagName !== 'LI') continue
+
+    const text = getListItemDirectText(item as HTMLElement)
+    if (text) {
+      entries.push({
+        text,
+        depth: detectTocDepth(text, fallbackDepth),
+      })
+    }
+
+    for (const childList of Array.from(item.children).filter((child) => child.tagName === 'UL' || child.tagName === 'OL')) {
+      entries.push(...collectTocEntries(childList, fallbackDepth + 1))
+    }
+  }
+
+  return entries
+}
+
+function buildTocList(entries: TocEntry[]): HTMLElement {
+  const root = document.createElement('ul')
+  root.setAttribute('data-wechatsync-toc', 'true')
+
+  for (const entry of entries) {
+    const item = document.createElement('li')
+    item.style.margin = '0 0 0.35em 0'
+    item.style.fontSize = '15px'
+    item.style.lineHeight = '1.75em'
+    item.textContent = `${'\u3000'.repeat(Math.max(0, entry.depth) * 2)}${entry.text}`
+    root.appendChild(item)
+  }
+
+  return root
+}
+
+function detectTocDepth(text: string, fallbackDepth: number): number {
+  const numericPrefix = text.match(/^(\d+(?:\.\d+)+)\b/)
+  if (numericPrefix) {
+    return numericPrefix[1].split('.').length - 1
+  }
+
+  if (/^[一二三四五六七八九十]+[、.．]/.test(text)) {
+    return 0
+  }
+
+  return fallbackDepth
+}
+
+function getListItemDirectText(li: HTMLElement): string {
+  const clone = li.cloneNode(true) as HTMLElement
+  clone.querySelectorAll('ul, ol').forEach((list) => list.remove())
+  return normalizeText(clone.textContent || '')
+}
+
+function normalizeText(text: string): string {
+  return text.replace(/\s+/g, ' ').trim()
+}
+
+function normalizeListItem(li: HTMLElement, options: ListNormalizeOptions): void {
+  removeEmptyListItemChildren(li)
+  unwrapSimpleListItemBlocks(li)
+  collapseDirectListItemBreaks(li)
+  normalizeDirectListItemTextNodes(li)
+  if (options.flattenListItemText) {
+    flattenSimpleListItemText(li)
+  }
+  moveNestedListsToEnd(li)
+}
+
+function removeEmptyListItemChildren(li: HTMLElement): void {
+  for (const child of Array.from(li.children)) {
+    if (!['P', 'DIV', 'SECTION', 'SPAN'].includes(child.tagName)) continue
+    if (child.querySelector('img, video, audio, iframe, canvas, svg, ul, ol')) continue
+    if (!child.textContent?.trim()) {
+      child.remove()
+    }
+  }
+}
+
+function collapseDirectListItemBreaks(li: HTMLElement): void {
+  if (li.querySelector('pre, table, blockquote')) return
+
+  for (const node of Array.from(li.childNodes)) {
+    if (node.nodeType === Node.ELEMENT_NODE && (node as Element).tagName === 'BR') {
+      node.replaceWith(document.createTextNode(' '))
+    }
+  }
+}
+
+function normalizeDirectListItemTextNodes(li: HTMLElement): void {
+  if (li.querySelector('pre, table, blockquote')) return
+
+  for (const node of Array.from(li.childNodes)) {
+    if (node.nodeType === Node.TEXT_NODE && node.textContent) {
+      node.textContent = node.textContent.replace(/\s+/g, ' ')
+    }
+  }
+}
+
+const INLINE_FORMAT_SELECTOR = 'strong, b, em, i, code, kbd, samp, a, del, s, u, mark, sub, sup, font, span[style]'
+
+function flattenSimpleListItemText(li: HTMLElement): void {
+  if (li.querySelector('pre, table, blockquote, img, video, audio, iframe, canvas, svg')) return
+
+  const nestedLists = Array.from(li.children).filter((child) => child.tagName === 'UL' || child.tagName === 'OL')
+
+  // 含语义行内格式（加粗、行内代码、链接等）时保留标签结构，仅解包多余块容器并收敛空白
+  if (hasDirectInlineFormatting(li)) {
+    flattenRichListItemInline(li)
+    return
+  }
+
+  const clone = li.cloneNode(true) as HTMLElement
+  clone.querySelectorAll('ul, ol').forEach((list) => list.remove())
+
+  const text = normalizeText(clone.textContent || '')
+  if (!text) return
+
+  li.textContent = text
+  for (const nestedList of nestedLists) {
+    li.appendChild(nestedList)
+  }
+}
+
+function hasDirectInlineFormatting(li: HTMLElement): boolean {
+  const clone = li.cloneNode(true) as HTMLElement
+  clone.querySelectorAll('ul, ol').forEach((list) => list.remove())
+  return !!clone.querySelector(INLINE_FORMAT_SELECTOR)
+}
+
+function flattenRichListItemInline(li: HTMLElement): void {
+  // 解包嵌套的简单块级容器（如 div > p），避免微信把列表项拆成多段
+  for (let i = 0; i < 3; i++) {
+    const blocks = Array.from(li.querySelectorAll('p, div, section')).filter((el) => {
+      if (el.closest('ul, ol') !== li.parentElement) return false
+      return !el.querySelector('ul, ol, table, pre, blockquote, img, video, audio, iframe, canvas, svg')
+    })
+    if (blocks.length === 0) break
+
+    for (const block of blocks) {
+      const parent = block.parentNode
+      if (!parent) continue
+      const hasText = !!block.textContent?.trim()
+      if (block.previousSibling && hasText) {
+        parent.insertBefore(document.createTextNode(' '), block)
+      }
+      while (block.firstChild) {
+        parent.insertBefore(block.firstChild, block)
+      }
+      if (block.nextSibling && hasText) {
+        parent.insertBefore(document.createTextNode(' '), block)
+      }
+      block.remove()
+    }
+  }
+
+  // 清理非嵌套列表内的 <br>
+  for (const br of Array.from(li.querySelectorAll('br'))) {
+    if (br.closest('ul, ol') === li.parentElement) {
+      br.replaceWith(document.createTextNode(' '))
+    }
+  }
+
+  // 规整非 code、非嵌套列表内的文本节点空白
+  const walker = document.createTreeWalker(li, NodeFilter.SHOW_TEXT)
+  let node = walker.nextNode()
+  while (node) {
+    const parentEl = node.parentElement
+    if (
+      parentEl &&
+      parentEl.closest('ul, ol') === li.parentElement &&
+      !parentEl.closest('code, pre') &&
+      node.textContent
+    ) {
+      node.textContent = node.textContent.replace(/\s+/g, ' ')
+    }
+    node = walker.nextNode()
+  }
+}
+
+function unwrapSimpleListItemBlocks(li: HTMLElement): void {
+  for (const child of Array.from(li.children)) {
+    if (!['P', 'DIV', 'SECTION'].includes(child.tagName)) continue
+    if (child.querySelector('ul, ol, table, pre, blockquote, img, video, audio, iframe, canvas, svg')) continue
+
+    const hasText = !!child.textContent?.trim()
+    if (child.previousSibling && hasText) {
+      li.insertBefore(document.createTextNode(' '), child)
+    }
+    child.querySelectorAll('br').forEach((br) => br.replaceWith(document.createTextNode(' ')))
+    while (child.firstChild) {
+      li.insertBefore(child.firstChild, child)
+    }
+    if (child.nextSibling && hasText) {
+      li.insertBefore(document.createTextNode(' '), child)
+    }
+    child.remove()
+  }
+}
+
+function moveNestedListsToEnd(li: HTMLElement): void {
+  const nestedLists = Array.from(li.children).filter((child) => child.tagName === 'UL' || child.tagName === 'OL')
+  for (const nestedList of nestedLists) {
+    li.appendChild(nestedList)
+  }
+}
+
+function flattenListIntoParent(childList: Element, parentList: Element): void {
+  const items = Array.from(childList.children).filter((child) => child.tagName === 'LI')
+  for (const item of items) {
+    normalizeListItem(item as HTMLElement, { flattenListItemText: false })
+    parentList.insertBefore(item, childList)
+  }
+  childList.remove()
+}
+
+function flattenNestedListsFromItem(li: HTMLElement, parentList: Element): void {
+  const nestedLists = Array.from(li.children).filter((child) => child.tagName === 'UL' || child.tagName === 'OL')
+  for (const nestedList of nestedLists) {
+    const items = Array.from(nestedList.children).filter((child) => child.tagName === 'LI')
+    for (const item of items) {
+      normalizeListItem(item as HTMLElement, { flattenListItemText: false })
+      parentList.insertBefore(item, li)
+    }
+  }
+}
+
+function hasDirectListItemContent(li: HTMLElement): boolean {
+  return Array.from(li.childNodes).some((node) => {
+    if (node.nodeType === Node.TEXT_NODE) {
+      return !!node.textContent?.trim()
+    }
+
+    if (node.nodeType !== Node.ELEMENT_NODE) return false
+
+    const el = node as HTMLElement
+    if (el.tagName === 'UL' || el.tagName === 'OL') return false
+    if (el.querySelector('img, video, audio, iframe, canvas, svg')) return true
+    return !!el.textContent?.trim()
+  })
+}
+
+function isEmptyListItem(li: HTMLElement): boolean {
+  const hasNestedList = hasDirectNestedList(li)
+  const hasMedia = !!li.querySelector('img, video, audio, iframe, canvas, svg')
+  return !hasNestedList && !hasMedia && !hasDirectListItemContent(li)
+}
+
+function hasDirectNestedList(li: HTMLElement): boolean {
+  return Array.from(li.children).some((child) => child.tagName === 'UL' || child.tagName === 'OL')
 }
 
 /**
