@@ -45,7 +45,6 @@
 
 如任何平台、机构或个人认为本项目的某项适配、代码或文档侵犯了您的合法权益，或存在其他合规关切，请通过以下方式联系我们，我们将在核实后第一时间处理或移除相关内容：
 
-- **Email**：`lljxx1@gmail.com`
 - **GitHub Issues**：https://github.com/wechatsync/Wechatsync/issues
 
 ---
@@ -59,6 +58,6 @@
 3. **AI / MCP / CLI Automation**: When using MCP, CLI, or AI agents, you remain responsible for reviewing all generated content and complying with each target platform's rules.
 4. **Local Execution & Security**: The extension runs locally in your browser using your own logged-in sessions without relay servers. Keep your device and local MCP/CLI tokens secure.
 5. **No Warranty ("AS IS")**: This software is provided "AS IS" without warranty of any kind, to the maximum extent permitted by applicable law.
-6. **Takedown / Legal Inquiries**: Rights holders or platform operators with concerns may contact `lljxx1@gmail.com` for prompt review and removal.
+6. **Takedown / Legal Inquiries**: Rights holders or platform operators with concerns may submit an issue at https://github.com/wechatsync/Wechatsync/issues for prompt review and removal.
 
 > 注：本文件仅作为开源项目的常规风险提示与免责说明，不构成正式法律意见；如涉及特定商业场景或合规需求，请咨询执业律师。
