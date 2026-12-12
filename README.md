@@ -300,9 +300,14 @@ pnpm build
 3. 打开要同步的文章页面
 4. 点击扩展图标，选择目标平台，一键同步
 
-## Author
+## 免责声明
 
-**fun** · 独立开发者 · [GitHub](https://github.com/lljxx1) · [主页](https://fun0.netlify.app/about/)
+- **工具中立**：本项目为独立维护的开源辅助工具，与微信、知乎、头条、掘金、小红书、CSDN、抖音、X 等任何第三方平台均无官方隶属或合作关系。
+- **合规与版权**：仅限用于用户**拥有著作权或已获合法授权**的内容同步及个人学习备份，严禁用于未经授权的搬运、洗稿、批量抓取或违法违规内容发布，用户对同步内容自行承担全部法律责任。
+- **平台与账号风险**：第三方平台接口及规则可能随时变化，因平台策略变动、风控限制、账号异常或 AI/MCP/CLI 自动化误操作导致的任何损失，开发者不承担责任。
+- **按现状提供**：本项目基于 GPL-3.0 按「现状（AS IS）」免费提供，不附带任何明示或默示担保。如任何权利人或平台认为存在侵权或不妥之处，请通过 [GitHub Issues](https://github.com/wechatsync/Wechatsync/issues) 联系核实处理。
+
+完整条款请参阅 [DISCLAIMER.md](DISCLAIMER.md) 及 [官网免责声明](https://www.wechatsync.com/disclaimer.html)。
 
 ## License
 
