@@ -778,10 +778,19 @@ function normalizeDirectListItemTextNodes(li: HTMLElement): void {
   }
 }
 
+const INLINE_FORMAT_SELECTOR = 'strong, b, em, i, code, kbd, samp, a, del, s, u, mark, sub, sup, font, span[style]'
+
 function flattenSimpleListItemText(li: HTMLElement): void {
   if (li.querySelector('pre, table, blockquote, img, video, audio, iframe, canvas, svg')) return
 
   const nestedLists = Array.from(li.children).filter((child) => child.tagName === 'UL' || child.tagName === 'OL')
+
+  // 含语义行内格式（加粗、行内代码、链接等）时保留标签结构，仅解包多余块容器并收敛空白
+  if (hasDirectInlineFormatting(li)) {
+    flattenRichListItemInline(li)
+    return
+  }
+
   const clone = li.cloneNode(true) as HTMLElement
   clone.querySelectorAll('ul, ol').forEach((list) => list.remove())
 
@@ -791,6 +800,62 @@ function flattenSimpleListItemText(li: HTMLElement): void {
   li.textContent = text
   for (const nestedList of nestedLists) {
     li.appendChild(nestedList)
+  }
+}
+
+function hasDirectInlineFormatting(li: HTMLElement): boolean {
+  const clone = li.cloneNode(true) as HTMLElement
+  clone.querySelectorAll('ul, ol').forEach((list) => list.remove())
+  return !!clone.querySelector(INLINE_FORMAT_SELECTOR)
+}
+
+function flattenRichListItemInline(li: HTMLElement): void {
+  // 解包嵌套的简单块级容器（如 div > p），避免微信把列表项拆成多段
+  for (let i = 0; i < 3; i++) {
+    const blocks = Array.from(li.querySelectorAll('p, div, section')).filter((el) => {
+      if (el.closest('ul, ol') !== li.parentElement) return false
+      return !el.querySelector('ul, ol, table, pre, blockquote, img, video, audio, iframe, canvas, svg')
+    })
+    if (blocks.length === 0) break
+
+    for (const block of blocks) {
+      const parent = block.parentNode
+      if (!parent) continue
+      const hasText = !!block.textContent?.trim()
+      if (block.previousSibling && hasText) {
+        parent.insertBefore(document.createTextNode(' '), block)
+      }
+      while (block.firstChild) {
+        parent.insertBefore(block.firstChild, block)
+      }
+      if (block.nextSibling && hasText) {
+        parent.insertBefore(document.createTextNode(' '), block)
+      }
+      block.remove()
+    }
+  }
+
+  // 清理非嵌套列表内的 <br>
+  for (const br of Array.from(li.querySelectorAll('br'))) {
+    if (br.closest('ul, ol') === li.parentElement) {
+      br.replaceWith(document.createTextNode(' '))
+    }
+  }
+
+  // 规整非 code、非嵌套列表内的文本节点空白
+  const walker = document.createTreeWalker(li, NodeFilter.SHOW_TEXT)
+  let node = walker.nextNode()
+  while (node) {
+    const parentEl = node.parentElement
+    if (
+      parentEl &&
+      parentEl.closest('ul, ol') === li.parentElement &&
+      !parentEl.closest('code, pre') &&
+      node.textContent
+    ) {
+      node.textContent = node.textContent.replace(/\s+/g, ' ')
+    }
+    node = walker.nextNode()
   }
 }
 
