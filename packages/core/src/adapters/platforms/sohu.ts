@@ -8,6 +8,51 @@ import { createLogger } from '../../lib/logger'
 
 const logger = createLogger('Sohu')
 
+/**
+ * 搜狐号的图片描述不是 figcaption，而是图片后面的
+ * `<span class="img-desc">`；同时图片所在段落必须带 `ql-align-center`，
+ * 否则解析器只会识别第一张图为图片块。
+ */
+export function withSohuImageCaptions(content: string): string {
+  function withCaption(imgTag: string) {
+    const attrs = imgTag.match(/<img\b([^>]*)>/i)?.[1] ?? ''
+    const caption = attrs.match(/\sdata-caption="([^"]*)"/i)?.[1]
+      ?? attrs.match(/\salt="([^"]*)"/i)?.[1]
+      ?? ''
+    if (!caption) return { html: imgTag, caption: '' }
+
+    const cleanAttrs = attrs.replace(/\sdata-caption="[^"]*"/i, '')
+    return {
+      caption,
+      html: `<img${cleanAttrs}><span class="img-desc" style="font-size: 16px;">${caption.slice(0, 60)}</span></img>`,
+    }
+  }
+
+  function withAlignCenter(attrs: string) {
+    const classMatch = attrs.match(/\bclass=(["'])(.*?)\1/i)
+    if (!classMatch) return `${attrs} class="ql-align-center"`
+    if (/\bql-align-center\b/.test(classMatch[2])) return attrs
+    return attrs.replace(classMatch[0], `class="${classMatch[2]} ql-align-center"`)
+  }
+
+  let result = content.replace(
+    /<p(\s[^>]*)?>\s*(<img\b[^>]*>)\s*<\/p>/gi,
+    (whole, attrs: string | undefined, imgTag: string) => {
+      const { html, caption } = withCaption(imgTag)
+      if (!caption) return whole
+      return `<p${withAlignCenter(attrs ?? '')}>${html}</p>`
+    }
+  )
+
+  // 不在 <p> 里的图片保持原来的包裹方式
+  result = result.replace(
+    /<img\b([^>]*)>(?!<span class="img-desc")/gi,
+    (tag) => withCaption(tag).html
+  )
+
+  return result
+}
+
 interface SohuAccountInfo {
   id: string
   nickName: string
@@ -38,6 +83,8 @@ export class SohuAdapter extends CodeAdapter {
   /** 预处理配置: 搜狐号使用 HTML 格式 */
   readonly preprocessConfig = {
     outputFormat: 'html' as const,
+    // 搜狐原生图片描述来自 data-caption，不能提前删掉 data-*
+    removeDataAttributes: false,
   }
 
   private accountInfo: SohuAccountInfo | null = null
@@ -167,6 +214,8 @@ export class SohuAdapter extends CodeAdapter {
           onProgress: options?.onImageProgress,
         }
       )
+
+      content = withSohuImageCaptions(content)
 
       // 4. 保存草稿 (v2 API - JSON 格式)
       const postData = {

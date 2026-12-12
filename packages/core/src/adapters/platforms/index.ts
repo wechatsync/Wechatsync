@@ -23,3 +23,8 @@ export { ZipDownloadAdapter } from './zip-download'
 export { EastmoneyAdapter } from './eastmoney'
 export { AliyunAdapter } from './aliyun'
 export { SspaiAdapter } from './sspai'
+
+// 私有适配器的本地重建版（上游已移入私有子模块，这里按发布版行为重写）
+export { ToutiaoAdapter } from './private-local/toutiao'
+export { NeteaseAdapter } from './private-local/netease'
+export { XiaohongshuAdapter } from './private-local/xiaohongshu'

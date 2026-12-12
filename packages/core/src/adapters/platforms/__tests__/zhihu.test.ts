@@ -66,3 +66,20 @@ describe('Zhihu draft formulas', () => {
       .toEqual(['https://pic1.zhimg.com/example.png'])
   })
 })
+
+describe('Zhihu image captions', () => {
+  it('keeps data-caption and unwraps the extra figure', async () => {
+    const document = await saveDraft(
+      '<figure><img src="https://pic1.zhimg.com/example.png" alt="现场" data-caption="原生图注">'
+      + '<figcaption>原生图注</figcaption></figure>'
+    )
+
+    expect(document.querySelectorAll('figure')).toHaveLength(1)
+    expect(document.querySelector('figure img')?.getAttribute('data-caption')).toBe('原生图注')
+    expect(document.querySelector('figure figcaption')?.textContent).toBe('原生图注')
+  })
+
+  it('does not remove data-* in preprocessing, because data-caption is the native caption field', () => {
+    expect(new ZhihuAdapter().preprocessConfig.removeDataAttributes).toBe(false)
+  })
+})
