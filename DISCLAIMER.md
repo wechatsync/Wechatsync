@@ -59,5 +59,3 @@
 4. **Local Execution & Security**: The extension runs locally in your browser using your own logged-in sessions without relay servers. Keep your device and local MCP/CLI tokens secure.
 5. **No Warranty ("AS IS")**: This software is provided "AS IS" without warranty of any kind, to the maximum extent permitted by applicable law.
 6. **Takedown / Legal Inquiries**: Rights holders or platform operators with concerns may submit an issue at https://github.com/wechatsync/Wechatsync/issues for prompt review and removal.
-
-> 注：本文件仅作为开源项目的常规风险提示与免责说明，不构成正式法律意见；如涉及特定商业场景或合规需求，请咨询执业律师。
