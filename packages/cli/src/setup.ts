@@ -322,6 +322,7 @@ export async function handleDoctorCommand(
 
   let bridgeMode: 'primary' | 'secondary' = 'primary'
   let extensionConnected = false
+  let tokenMismatch = false
   let pingInfo: { pong?: boolean; version?: string; tokenValid?: boolean } | null = null
   let platforms: PlatformInfo[] = []
   let connectionError: string | undefined
@@ -330,6 +331,10 @@ export async function handleDoctorCommand(
     await bridge.start()
     bridgeMode = bridge.getMode()
     extensionConnected = await bridge.ensureConnected(4000)
+    tokenMismatch = !extensionConnected && bridge.getLastAuthError() === 'token_mismatch'
+    if (tokenMismatch) {
+      connectionError = 'Token 不匹配'
+    }
 
     if (extensionConnected) {
       try {
@@ -391,7 +396,9 @@ export async function handleDoctorCommand(
         ? chalk.green(
             `✓ 已连接 (${report.bridgeMode}${report.pairedExtensionVersion ? `, 扩展 v${report.pairedExtensionVersion}` : ''})`
           )
-        : chalk.red('✗ 未连接 (请确认 Chrome/Edge 已打开并安装「文章同步助手」扩展)')
+        : tokenMismatch
+          ? chalk.red(`✗ Token 不匹配 (来源: ${report.tokenSource}，请检查 WECHATSYNC_TOKEN 环境变量或运行 wechatsync pair)`)
+          : chalk.red('✗ 未连接 (请确认 Chrome/Edge 已打开并安装「文章同步助手」扩展)')
     }`
   )
   if (report.extensionConnected && pingInfo && pingInfo.tokenValid === false) {

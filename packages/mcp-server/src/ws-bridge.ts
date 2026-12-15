@@ -51,12 +51,14 @@ export class ExtensionBridge {
     process.env.WECHATSYNC_UPLOAD_TIMEOUT,
     60000
   )
-  private connectionResolvers: Array<() => void> = []
+  private connectionResolvers: Array<{ resolve: () => void; reject: (error: Error) => void }> = []
+  private authFailTimer: NodeJS.Timeout | null = null
   private heartbeatTimer: NodeJS.Timeout | null = null
   private missedHeartbeats = 0
   private syncMutex: Promise<unknown> = Promise.resolve()
   private readonly startedAt = Date.now()
   private primaryStatus: PrimaryStatus | null = null
+  private lastAuthError: 'token_mismatch' | null = null
 
   // 安全验证 token（优先读取环境变量，回退读取 ~/.wechatsync/config.json）
   private token: string = resolveToken().token
@@ -175,12 +177,14 @@ export class ExtensionBridge {
               }
             }
             this.client = ws
+            this.lastAuthError = null
+            if (this.authFailTimer) { clearTimeout(this.authFailTimer); this.authFailTimer = null }
             this.missedHeartbeats = 0
             this.startHeartbeat()
 
             // 通知等待连接的 Promise
-            for (const resolver of this.connectionResolvers) {
-              resolver()
+            for (const waiter of this.connectionResolvers) {
+              waiter.resolve()
             }
             this.connectionResolvers = []
           }
@@ -218,9 +222,22 @@ export class ExtensionBridge {
                     acceptClient()
                     ws.send(JSON.stringify({ id: msg.id, result: { ok: true } }))
                   } else {
+                    this.lastAuthError = 'token_mismatch'
                     if (legacyTimer) { clearTimeout(legacyTimer); legacyTimer = null }
                     if (authTimeout) { clearTimeout(authTimeout); authTimeout = null }
                     ws.close(1008, 'Invalid token')
+                    // 收到明确 Token 不匹配后快速失败（留 1.5s 缓冲，防止本机同时装着另一个有效扩展）
+                    if (!this.authFailTimer && this.connectionResolvers.length > 0) {
+                      this.authFailTimer = setTimeout(() => {
+                        this.authFailTimer = null
+                        if (!this.client && this.lastAuthError === 'token_mismatch') {
+                          const waiters = this.connectionResolvers.splice(0)
+                          for (const waiter of waiters) {
+                            waiter.reject(new Error('timeout:token_mismatch'))
+                          }
+                        }
+                      }, 1500)
+                    }
                   }
                   return
                 }
@@ -334,6 +351,10 @@ export class ExtensionBridge {
    */
   stop(): void {
     this.stopHeartbeat()
+    if (this.authFailTimer) {
+      clearTimeout(this.authFailTimer)
+      this.authFailTimer = null
+    }
     for (const pending of this.pendingRequests.values()) {
       clearTimeout(pending.timeout)
       pending.reject(new Error('Bridge stopped before the request completed'))
@@ -406,6 +427,10 @@ export class ExtensionBridge {
     return this.primaryStatus
   }
 
+  getLastAuthError(): 'token_mismatch' | null {
+    return this.lastAuthError
+  }
+
   /**
    * 同步检查当前实例（PRIMARY）是否已直连 Extension
    */
@@ -455,18 +480,25 @@ export class ExtensionBridge {
       }
 
       return new Promise((resolve, reject) => {
+        const waiter = {
+          resolve: () => {
+            clearTimeout(timeout)
+            resolve()
+          },
+          reject: (err: Error) => {
+            clearTimeout(timeout)
+            reject(err)
+          },
+        }
         const timeout = setTimeout(() => {
-          const index = this.connectionResolvers.indexOf(resolve)
+          const index = this.connectionResolvers.indexOf(waiter)
           if (index > -1) {
             this.connectionResolvers.splice(index, 1)
           }
-          reject(new Error('timeout'))
+          reject(new Error(this.lastAuthError === 'token_mismatch' ? 'timeout:token_mismatch' : 'timeout'))
         }, timeoutMs)
 
-        this.connectionResolvers.push(() => {
-          clearTimeout(timeout)
-          resolve()
-        })
+        this.connectionResolvers.push(waiter)
       })
     } else {
       // SECONDARY 模式：轮询 PRIMARY 健康状态，PRIMARY 消失则尝试接管
@@ -510,16 +542,23 @@ export class ExtensionBridge {
                 return
               }
 
+              const promoteWaiter = {
+                resolve: () => {
+                  clearTimeout(promoteTimeout)
+                  resolve()
+                },
+                reject: (err: Error) => {
+                  clearTimeout(promoteTimeout)
+                  reject(err)
+                },
+              }
               const promoteTimeout = setTimeout(() => {
-                const index = this.connectionResolvers.indexOf(resolve)
+                const index = this.connectionResolvers.indexOf(promoteWaiter)
                 if (index > -1) this.connectionResolvers.splice(index, 1)
                 reject(new Error('timeout:no_extension'))
               }, remaining)
 
-              this.connectionResolvers.push(() => {
-                clearTimeout(promoteTimeout)
-                resolve()
-              })
+              this.connectionResolvers.push(promoteWaiter)
               return
             }
             // 接管失败，继续轮询

@@ -17,6 +17,7 @@ import path from 'path'
 import juice from 'juice'
 import {
   ExtensionBridge,
+  resolveToken,
   splitPlatformsByPreflight,
   enrichSyncResult,
   recordSyncAndGetMilestoneTip,
@@ -25,7 +26,7 @@ import {
 import type { PlatformInfo, SyncResult } from '@wechatsync/mcp-server/bridge'
 import { handleSetupCommand, handlePairCommand, handleDoctorCommand } from './setup'
 
-const CLI_VERSION = '1.2.0'
+const CLI_VERSION = '1.2.1'
 const WS_PORT = parseInt(process.env.SYNC_WS_PORT || '9527', 10)
 
 // 官网和安装地址
@@ -682,6 +683,16 @@ async function createBridge(opts?: { json?: boolean }): Promise<ExtensionBridge 
           console.log(chalk.gray(`PRIMARY 进程: PID ${primaryStatus.pid}，启动时间: ${startedAt}`))
         }
         console.log(chalk.gray('请确保浏览器已打开，或运行 wechatsync pair 重新配对'))
+      }
+    } else if (errMsg.includes('token_mismatch')) {
+      const tokenInfo = resolveToken()
+      console.log()
+      console.log(chalk.red('连接失败: Chrome 扩展已连上，但 Token 不匹配'))
+      if (tokenInfo.source === 'env') {
+        console.log(chalk.yellow('当前 Token 来自环境变量 WECHATSYNC_TOKEN / MCP_TOKEN（优先级高于本地配对文件）'))
+        console.log(chalk.gray('请检查环境变量是否与扩展「设置 → 同步桥接」中的 Token 一致，或取消该环境变量后运行 wechatsync pair 重新配对'))
+      } else {
+        console.log(chalk.gray('请确认扩展「设置 → 同步桥接」中的 Token 与 ~/.wechatsync/config.json 一致，或运行 wechatsync pair 重新配对'))
       }
     } else {
       // PRIMARY 模式超时：Extension 没连上来
