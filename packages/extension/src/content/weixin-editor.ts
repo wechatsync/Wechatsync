@@ -10,6 +10,8 @@ const logger = createLogger('WeixinEditor')
 
 ;(() => {
 
+const EXTENSION_ORIGIN = new URL(chrome.runtime.getURL('')).origin
+
 let dialogIframe: HTMLIFrameElement | null = null
 let dialogContainer: HTMLElement | null = null
 
@@ -135,6 +137,7 @@ async function openSyncDialog() {
   document.body.appendChild(dialogContainer)
 
   const handleReady = (event: MessageEvent) => {
+    if (event.origin !== EXTENSION_ORIGIN || event.source !== dialogIframe?.contentWindow) return
     try {
       const data = typeof event.data === 'string' ? JSON.parse(event.data) : event.data
       if (data.type === 'SYNC_DIALOG_READY') {
@@ -143,7 +146,7 @@ async function openSyncDialog() {
           type: 'INIT_DATA',
           article,
           platforms,
-        }), '*')
+        }), EXTENSION_ORIGIN)
       }
     } catch { /* ignore */ }
   }
@@ -160,6 +163,7 @@ function closeSyncDialog() {
 
 // Listen to messages from iframe
 window.addEventListener('message', (event) => {
+  if (event.origin !== EXTENSION_ORIGIN || !dialogIframe || event.source !== dialogIframe.contentWindow) return
   try {
     const data = typeof event.data === 'string' ? JSON.parse(event.data) : event.data
 
@@ -181,13 +185,13 @@ window.addEventListener('message', (event) => {
           results: response.results,
           rateLimitWarning: response.rateLimitWarning,
           syncId,
-        }), '*')
+        }), EXTENSION_ORIGIN)
       }).catch(error => {
         dialogIframe?.contentWindow?.postMessage(JSON.stringify({
           type: 'SYNC_ERROR',
           error: (error as Error).message,
           syncId,
-        }), '*')
+        }), EXTENSION_ORIGIN)
       })
     }
   } catch { /* ignore */ }
@@ -202,14 +206,14 @@ chrome.runtime.onMessage.addListener((message) => {
       type: 'SYNC_PROGRESS',
       result: message.payload?.result,
       syncId: message.syncId,
-    }), '*')
+    }), EXTENSION_ORIGIN)
   }
   if (message.type === 'SYNC_DETAIL_PROGRESS') {
     dialogIframe.contentWindow?.postMessage(JSON.stringify({
       type: 'SYNC_DETAIL_PROGRESS',
       progress: message.payload,
       syncId: message.syncId,
-    }), '*')
+    }), EXTENSION_ORIGIN)
   }
 })
 

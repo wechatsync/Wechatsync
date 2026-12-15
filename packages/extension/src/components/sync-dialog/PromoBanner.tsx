@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react'
 import { X, ExternalLink } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { getActiveBanner, dismissBanner, type RemoteBanner } from '@/lib/remote-config'
+import { isSafeHttpUrl } from '@/lib/sanitize'
 
 const styleMap: Record<string, string> = {
   info: 'bg-blue-50 dark:bg-blue-950/30 border-blue-200 dark:border-blue-800 text-blue-800 dark:text-blue-300',
@@ -43,7 +44,7 @@ export function PromoBanner() {
           {banner.description && (
             <p className="text-xs opacity-75 mt-0.5 leading-4">{banner.description}</p>
           )}
-          {banner.action && (
+          {banner.action && isSafeHttpUrl(banner.action.url) && (
             <a
               href={banner.action.url}
               target="_blank"

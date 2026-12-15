@@ -35,8 +35,169 @@ import {
   BADGE_COLORS,
   type ActiveSyncState,
 } from './sync-service'
+import {
+  isTrustedWebOrigin,
+  TRUSTED_WEB_ORIGINS_KEY,
+  PENDING_ORIGIN_REQUESTS_KEY,
+  DISMISSED_ORIGIN_REQUESTS_KEY,
+  type PendingOriginRequest,
+} from '../lib/trusted-origins'
+import { isSafeExternalHttpUrl } from '../lib/sanitize'
 
 const logger = createLogger('Background')
+const EXTENSION_URL_PREFIX = chrome.runtime.getURL('')
+const ALLOWED_MAGIC_CALL_METHODS = new Set(['checkAuth', 'uploadImage'])
+
+// 独立授权小窗状态（全局严格单窗口互斥锁，支持并发请求共享同一授权结果）
+let activeAuthWindowId: number | null = null
+let activeAuthWindowOrigin: string | null = null
+let authWindowOpeningPromise: Promise<boolean> | null = null
+const pendingAuthWaiters = new Map<string, Array<(allowed: boolean) => void>>()
+
+function settleOriginAuthWaiters(origin: string, allowed: boolean) {
+  const waiters = pendingAuthWaiters.get(origin)
+  if (!waiters) return
+  pendingAuthWaiters.delete(origin)
+  for (const resolve of waiters) {
+    resolve(allowed)
+  }
+}
+
+chrome.windows.onRemoved.addListener((windowId) => {
+  if (activeAuthWindowId !== null && windowId === activeAuthWindowId) {
+    const origin = activeAuthWindowOrigin
+    activeAuthWindowId = null
+    activeAuthWindowOrigin = null
+    if (origin && pendingAuthWaiters.has(origin)) {
+      settleOriginAuthWaiters(origin, false)
+    }
+  }
+})
+
+function enqueueOriginAuthWaiter(origin: string): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    const timer = setTimeout(() => {
+      const list = pendingAuthWaiters.get(origin)
+      if (list) {
+        const idx = list.indexOf(onDone)
+        if (idx >= 0) list.splice(idx, 1)
+        if (list.length === 0) pendingAuthWaiters.delete(origin)
+      }
+      resolve(false)
+    }, 60000)
+
+    const onDone = (allowed: boolean) => {
+      clearTimeout(timer)
+      resolve(allowed)
+    }
+
+    const list = pendingAuthWaiters.get(origin) || []
+    list.push(onDone)
+    pendingAuthWaiters.set(origin, list)
+  })
+}
+
+async function openOriginAuthWindow(origin: string): Promise<boolean> {
+  // 1. 若已有同源授权窗（已打开或正在创建中），直接复用等待队列，保证绝不重复弹窗
+  if (activeAuthWindowOrigin === origin) {
+    if (activeAuthWindowId !== null) {
+      chrome.windows.update(activeAuthWindowId, { focused: true }).catch(() => {})
+    }
+    return enqueueOriginAuthWaiter(origin)
+  }
+
+  // 2. 若其他站点正在打开或已打开授权窗，严格不叠弹第 2 个窗口
+  if (activeAuthWindowId !== null || authWindowOpeningPromise !== null) {
+    return false
+  }
+
+  // 3. 同步占位（在任何 await 之前锁定），彻底杜绝并发创建多个窗口
+  activeAuthWindowOrigin = origin
+  const waiterPromise = enqueueOriginAuthWaiter(origin)
+
+  authWindowOpeningPromise = (async () => {
+    try {
+      const width = 380
+      const height = 380
+      let left: number | undefined
+      let top: number | undefined
+      try {
+        const currentWindow = await chrome.windows.getCurrent()
+        if (currentWindow.left !== undefined && currentWindow.width !== undefined) {
+          left = Math.round(currentWindow.left + (currentWindow.width - width) / 2)
+        }
+        if (currentWindow.top !== undefined && currentWindow.height !== undefined) {
+          top = Math.round(currentWindow.top + (currentWindow.height - height) / 2)
+        }
+      } catch {
+        // ignore
+      }
+
+      const win = await chrome.windows.create({
+        url: chrome.runtime.getURL('src/popup/index.html') + '#/authorize?origin=' + encodeURIComponent(origin),
+        type: 'popup',
+        width,
+        height,
+        left,
+        top,
+        focused: true,
+      })
+      activeAuthWindowId = win.id ?? null
+      return true
+    } catch {
+      activeAuthWindowId = null
+      activeAuthWindowOrigin = null
+      settleOriginAuthWaiters(origin, false)
+      return false
+    } finally {
+      authWindowOpeningPromise = null
+    }
+  })()
+
+  const opened = await authWindowOpeningPromise
+  if (!opened) return false
+  return waiterPromise
+}
+
+function isExtensionPage(sender?: chrome.runtime.MessageSender): boolean {
+  if (!sender || sender.id !== chrome.runtime.id) return false
+  return typeof sender.url === 'string' && sender.url.startsWith(EXTENSION_URL_PREFIX)
+}
+
+function requireExtensionPage(sender?: chrome.runtime.MessageSender): void {
+  if (!isExtensionPage(sender)) {
+    throw new Error('Unauthorized message sender')
+  }
+}
+
+async function requireExtensionOrTrustedSender(sender?: chrome.runtime.MessageSender, allowWeixin = false): Promise<void> {
+  if (isExtensionPage(sender)) return
+  if (sender?.id === chrome.runtime.id && typeof sender.url === 'string') {
+    try {
+      const parsed = new URL(sender.url)
+      if (allowWeixin && parsed.origin === 'https://mp.weixin.qq.com') return
+      if (await isTrustedWebOrigin(parsed.origin)) return
+    } catch {
+      // fall through
+    }
+  }
+  throw new Error('Unauthorized message sender')
+}
+
+function validateWebSocketUrl(url: string): string {
+  const trimmed = (url || '').trim()
+  if (!trimmed) return ''
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    throw new Error('Invalid MCP server URL')
+  }
+  if (parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:') {
+    throw new Error('MCP server URL must use ws:// or wss://')
+  }
+  return trimmed
+}
 
 type CMSType = 'wordpress' | 'typecho' | 'metaweblog'
 
@@ -67,6 +228,9 @@ type MessageAction =
   | { type: 'CLEAR_UPDATE_BADGE' }
   | { type: 'GET_PREPROCESS_CONFIGS'; platforms: string[] }
   | { type: 'TRIGGER_OPEN_EDITOR' }
+  | { type: 'REQUEST_ORIGIN_AUTH'; payload?: { userGesture?: boolean } }
+  | { type: 'GET_PENDING_ORIGIN_REQUEST'; payload?: { origin?: string } }
+  | { type: 'RESOLVE_ORIGIN_AUTH'; payload: { origin: string; allow: boolean } }
 
 /**
  * 消息处理
@@ -88,6 +252,7 @@ async function handleMessage(message: MessageAction, sender?: chrome.runtime.Mes
     }
 
     case 'CHECK_ALL_AUTH': {
+      await requireExtensionOrTrustedSender(sender, true)
       const forceRefresh = message.payload?.forceRefresh ?? false
       const dslPlatforms = await checkAllPlatformsAuth(forceRefresh)
 
@@ -120,12 +285,14 @@ async function handleMessage(message: MessageAction, sender?: chrome.runtime.Mes
     }
 
     case 'CHECK_AUTH': {
+      await requireExtensionOrTrustedSender(sender, true)
       const { platformId } = message.payload
       const auth = await checkPlatformAuth(platformId)
       return { auth }
     }
 
     case 'SYNC_ARTICLE': {
+      await requireExtensionOrTrustedSender(sender, true)
       const { article, platforms, allSelectedPlatforms, skipHistory, source = 'popup', syncId: passedSyncId } = message.payload
       const senderTabId = sender?.tab?.id
 
@@ -176,6 +343,7 @@ async function handleMessage(message: MessageAction, sender?: chrome.runtime.Mes
     }
 
     case 'OPEN_SYNC_PAGE': {
+      requireExtensionPage(sender)
       // 获取扩展的 popup 页面 URL (支持 hash 路由)
       const path = message.path || ''
       const popupUrl = chrome.runtime.getURL('src/popup/index.html') + (path ? `#${path}` : '')
@@ -207,6 +375,7 @@ async function handleMessage(message: MessageAction, sender?: chrome.runtime.Mes
     }
 
     case 'TEST_CMS_CONNECTION': {
+      requireExtensionPage(sender)
       const { type, url, username, password } = message.payload
       const credentials = { url, username, password }
 
@@ -235,6 +404,7 @@ async function handleMessage(message: MessageAction, sender?: chrome.runtime.Mes
     }
 
     case 'SYNC_TO_CMS': {
+      requireExtensionPage(sender)
       const { accountId, article } = message.payload
 
       try {
@@ -335,6 +505,7 @@ async function handleMessage(message: MessageAction, sender?: chrome.runtime.Mes
     }
 
     case 'MCP_ENABLE': {
+      requireExtensionPage(sender)
       // 检查是否已有 token，没有才生成新的
       const storage = await chrome.storage.local.get(['mcpToken', 'mcpServerUrl'])
       const token = storage.mcpToken || crypto.randomUUID()
@@ -353,6 +524,7 @@ async function handleMessage(message: MessageAction, sender?: chrome.runtime.Mes
     }
 
     case 'MCP_DISABLE': {
+      requireExtensionPage(sender)
       // 只关闭连接，保留 token（下次启用时复用）
       await chrome.storage.local.set({ mcpEnabled: false })
       mcpClient.clearToken()
@@ -363,8 +535,9 @@ async function handleMessage(message: MessageAction, sender?: chrome.runtime.Mes
     }
 
     case 'MCP_SET_SERVER_URL': {
-      const url = message.payload.url
-      await chrome.storage.local.set({ mcpServerUrl: url || '' })
+      requireExtensionPage(sender)
+      const url = validateWebSocketUrl(message.payload.url)
+      await chrome.storage.local.set({ mcpServerUrl: url })
       mcpClient.setServerUrl(url)
       // 地址变更后，断开重连
       if (mcpClient.isConnected()) {
@@ -377,16 +550,19 @@ async function handleMessage(message: MessageAction, sender?: chrome.runtime.Mes
     }
 
     case 'MCP_WATCH_START': {
+      requireExtensionPage(sender)
       mcpClient.setActivelyWatched(true)
       return { success: true }
     }
 
     case 'MCP_WATCH_STOP': {
+      requireExtensionPage(sender)
       mcpClient.setActivelyWatched(false)
       return { success: true }
     }
 
     case 'MCP_STATUS': {
+      requireExtensionPage(sender)
       const storage = await chrome.storage.local.get(['mcpEnabled', 'mcpToken', 'mcpServerUrl', 'mcpPairedAt'])
       const mcpStatus = getMcpStatus()
       return {
@@ -459,11 +635,13 @@ async function handleMessage(message: MessageAction, sender?: chrome.runtime.Mes
     }
 
     case 'CLEAR_SYNC_STATE': {
+      requireExtensionPage(sender)
       await clearSyncState()
       return { success: true }
     }
 
     case 'UPDATE_SYNC_STATUS': {
+      requireExtensionPage(sender)
       const { status } = message.payload
       const currentState = await chrome.storage.local.get(SYNC_STATE_KEY)
       const syncState = currentState[SYNC_STATE_KEY] as ActiveSyncState | undefined
@@ -475,6 +653,7 @@ async function handleMessage(message: MessageAction, sender?: chrome.runtime.Mes
     }
 
     case 'CANCEL_SYNC': {
+      requireExtensionPage(sender)
       const cancelled = cancelSync()
       logger.info('Sync cancelled:', cancelled)
       return { success: cancelled }
@@ -526,6 +705,7 @@ async function handleMessage(message: MessageAction, sender?: chrome.runtime.Mes
     }
 
     case 'UPLOAD_IMAGE': {
+      await requireExtensionOrTrustedSender(sender)
       const { src, platform = 'weibo' } = message.payload
 
       try {
@@ -543,11 +723,15 @@ async function handleMessage(message: MessageAction, sender?: chrome.runtime.Mes
         // 处理 base64 或 URL
         let blob: Blob
 
+        if (typeof src !== 'string' || !src) {
+          return { error: 'Invalid image source' }
+        }
+
         if (src.startsWith('data:')) {
           // data URI 格式: data:image/png;base64,xxxxx
-          const matches = src.match(/^data:([^;]+);base64,(.+)$/)
+          const matches = src.match(/^data:(image\/(?:png|jpeg|jpg|gif|webp|bmp|avif));base64,(.+)$/i)
           if (!matches) {
-            return { error: 'Invalid data URI format' }
+            return { error: 'Invalid or unsupported data URI format' }
           }
           const mimeType = matches[1]
           const base64Data = matches[2]
@@ -558,8 +742,14 @@ async function handleMessage(message: MessageAction, sender?: chrome.runtime.Mes
           }
           blob = new Blob([bytes], { type: mimeType })
         } else {
-          // URL 格式，需要先获取图片
-          const response = await fetch(src)
+          if (!isSafeExternalHttpUrl(src)) {
+            return { error: 'Image URL is not allowed' }
+          }
+          // URL 格式，需要先获取图片（不携带跨站 Cookie）
+          const response = await fetch(src, { credentials: 'omit' })
+          if (!response.ok) {
+            return { error: `Failed to fetch image (HTTP ${response.status})` }
+          }
           blob = await response.blob()
         }
 
@@ -573,11 +763,16 @@ async function handleMessage(message: MessageAction, sender?: chrome.runtime.Mes
     }
 
     case 'MAGIC_CALL': {
+      await requireExtensionOrTrustedSender(sender)
       const { methodName, data } = message.payload
 
       try {
+        if (typeof methodName !== 'string' || !ALLOWED_MAGIC_CALL_METHODS.has(methodName)) {
+          return { error: `Method not allowed: ${String(methodName)}` }
+        }
+
         // 获取平台适配器
-        const platform = data.account?.type || data.platform || 'weibo'
+        const platform = data?.account?.type || data?.platform || 'weibo'
         const adapter = await getAdapter(platform)
 
         if (!adapter) {
@@ -599,6 +794,7 @@ async function handleMessage(message: MessageAction, sender?: chrome.runtime.Mes
     }
 
     case 'CLEAR_UPDATE_BADGE': {
+      requireExtensionPage(sender)
       // 清除版本更新 badge
       await chrome.action.setBadgeText({ text: '' })
       logger.info('Update badge cleared')
@@ -649,6 +845,168 @@ async function handleMessage(message: MessageAction, sender?: chrome.runtime.Mes
         platforms: [...dslWithType, ...cmsPlatforms].filter(p => !hidden.includes(p.id)),
         selectedPlatforms: [],
       })
+      return { success: true }
+    }
+
+    case 'REQUEST_ORIGIN_AUTH': {
+      // 仅允许顶层网页触发授权请求，拦截所有第三方 iframe 骚扰
+      if (!sender || sender.id !== chrome.runtime.id || sender.frameId !== 0 || !sender.url) {
+        return { status: 'ignored' }
+      }
+      let origin: string
+      try {
+        const parsed = new URL(sender.url)
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+          return { status: 'ignored' }
+        }
+        origin = parsed.origin
+      } catch {
+        return { status: 'ignored' }
+      }
+
+      if (await isTrustedWebOrigin(origin)) {
+        return { status: 'trusted' }
+      }
+
+      const sessionData = await chrome.storage.session.get([
+        PENDING_ORIGIN_REQUESTS_KEY,
+        DISMISSED_ORIGIN_REQUESTS_KEY,
+      ])
+      const dismissed: string[] = Array.isArray(sessionData[DISMISSED_ORIGIN_REQUESTS_KEY])
+        ? sessionData[DISMISSED_ORIGIN_REQUESTS_KEY]
+        : []
+      if (dismissed.includes(origin)) {
+        return { status: 'dismissed' }
+      }
+
+      const pending: Record<string, PendingOriginRequest> =
+        (sessionData[PENDING_ORIGIN_REQUESTS_KEY] as Record<string, PendingOriginRequest>) || {}
+      pending[origin] = {
+        origin,
+        title: sender.tab?.title || '',
+        requestedAt: Date.now(),
+      }
+      // 限制缓存上限，防止异常刷屏
+      const entries = Object.values(pending)
+        .sort((a, b) => b.requestedAt - a.requestedAt)
+        .slice(0, 10)
+      const trimmed: Record<string, PendingOriginRequest> = {}
+      for (const item of entries) trimmed[item.origin] = item
+
+      await chrome.storage.session.set({ [PENDING_ORIGIN_REQUESTS_KEY]: trimmed })
+
+      if (sender.tab?.id) {
+        chrome.action.setBadgeText({ text: '?', tabId: sender.tab.id }).catch(() => {})
+        chrome.action.setBadgeBackgroundColor({ color: BADGE_COLORS.partial, tabId: sender.tab.id }).catch(() => {})
+      }
+
+      // 仅当用户在网页上有过交互手势时弹出独立授权小窗（防页面静默加载时乱弹窗）
+      if (message.payload?.userGesture) {
+        const allowed = await openOriginAuthWindow(origin)
+        return { status: allowed ? 'trusted' : 'denied', origin }
+      }
+
+      return { status: 'pending', origin }
+    }
+
+    case 'GET_PENDING_ORIGIN_REQUEST': {
+      requireExtensionPage(sender)
+      const sessionData = await chrome.storage.session.get(PENDING_ORIGIN_REQUESTS_KEY)
+      const pending = (sessionData[PENDING_ORIGIN_REQUESTS_KEY] as Record<string, PendingOriginRequest>) || {}
+
+      // 若调用方指定了 origin（例如独立授权窗 #/authorize?origin=...），精确返回该 origin
+      const requestedOrigin = message.payload?.origin
+      if (requestedOrigin && pending[requestedOrigin] && !(await isTrustedWebOrigin(requestedOrigin))) {
+        return { request: pending[requestedOrigin] }
+      }
+
+      // 否则优先返回当前活动标签页的待授权请求
+      const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true })
+      let activeOrigin: string | null = null
+      if (activeTab?.url) {
+        try {
+          const parsed = new URL(activeTab.url)
+          if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+            activeOrigin = parsed.origin
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      if (activeOrigin && pending[activeOrigin] && !(await isTrustedWebOrigin(activeOrigin))) {
+        return { request: pending[activeOrigin] }
+      }
+
+      // 回退：返回最近一条尚未授权的请求
+      const sorted = Object.values(pending).sort((a, b) => b.requestedAt - a.requestedAt)
+      for (const item of sorted) {
+        if (!(await isTrustedWebOrigin(item.origin))) {
+          return { request: item }
+        }
+      }
+
+      return { request: null }
+    }
+
+    case 'RESOLVE_ORIGIN_AUTH': {
+      requireExtensionPage(sender)
+      const { origin, allow } = message.payload || {}
+      if (typeof origin !== 'string' || !origin) {
+        return { success: false, error: 'Invalid origin' }
+      }
+
+      const sessionData = await chrome.storage.session.get([
+        PENDING_ORIGIN_REQUESTS_KEY,
+        DISMISSED_ORIGIN_REQUESTS_KEY,
+      ])
+      const pending = { ...((sessionData[PENDING_ORIGIN_REQUESTS_KEY] as Record<string, PendingOriginRequest>) || {}) }
+      delete pending[origin]
+
+      if (allow) {
+        const localData = await chrome.storage.local.get(TRUSTED_WEB_ORIGINS_KEY)
+        const current: string[] = Array.isArray(localData[TRUSTED_WEB_ORIGINS_KEY])
+          ? localData[TRUSTED_WEB_ORIGINS_KEY]
+          : []
+        if (!current.includes(origin)) {
+          await chrome.storage.local.set({ [TRUSTED_WEB_ORIGINS_KEY]: [...current, origin] })
+        }
+        await chrome.storage.session.set({ [PENDING_ORIGIN_REQUESTS_KEY]: pending })
+      } else {
+        const dismissed: string[] = Array.isArray(sessionData[DISMISSED_ORIGIN_REQUESTS_KEY])
+          ? sessionData[DISMISSED_ORIGIN_REQUESTS_KEY]
+          : []
+        const nextDismissed = dismissed.includes(origin) ? dismissed : [...dismissed, origin]
+        await chrome.storage.session.set({
+          [PENDING_ORIGIN_REQUESTS_KEY]: pending,
+          [DISMISSED_ORIGIN_REQUESTS_KEY]: nextDismissed,
+        })
+      }
+
+      // 清理匹配该 origin 的标签页角标
+      const tabs = await chrome.tabs.query({})
+      for (const tab of tabs) {
+        if (!tab.id || !tab.url) continue
+        try {
+          if (new URL(tab.url).origin === origin) {
+            chrome.action.setBadgeText({ text: '', tabId: tab.id }).catch(() => {})
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      settleOriginAuthWaiters(origin, Boolean(allow))
+      if (activeAuthWindowOrigin === origin) {
+        const winId = activeAuthWindowId
+        activeAuthWindowId = null
+        activeAuthWindowOrigin = null
+        // 若从 Popup 卡片等其他入口完成授权，顺手关闭已打开的独立授权窗避免残留
+        if (winId !== null && sender?.tab?.windowId !== winId) {
+          chrome.windows.remove(winId).catch(() => {})
+        }
+      }
+
       return { success: true }
     }
 
@@ -750,32 +1108,6 @@ chrome.runtime.onInstalled.addListener(async details => {
   // 记录安装时间（用于首次同步追踪）
   if (details.reason === 'install') {
     recordInstallTimestamp().catch(() => {})
-  }
-
-  // 升级时打开 changelog 页面
-  if (details.reason === 'update') {
-    const previousVersion = details.previousVersion || '0.0.0'
-    const currentVersion = chrome.runtime.getManifest().version
-
-    // 重要版本升级时显示更新日志
-    const showChangelogVersions = ['2.0.8', '2.0.9', '2.0.10']
-    if (
-      showChangelogVersions.includes(currentVersion) ||
-      (previousVersion.startsWith('1.') && currentVersion.startsWith('2.'))
-    ) {
-      chrome.tabs.create({
-        url: 'https://www.wechatsync.com/changelog?from=' + previousVersion + '&to=' + currentVersion,
-        active: true,
-      })
-    }
-  }
-
-  // 首次安装时打开欢迎页
-  if (details.reason === 'install') {
-    chrome.tabs.create({
-      url: 'https://www.wechatsync.com/?utm_source=extension&utm_medium=install',
-      active: true,
-    })
   }
 })
 

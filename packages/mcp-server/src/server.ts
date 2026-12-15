@@ -257,12 +257,12 @@ export class SyncAssistantMcpServer {
     // 启动 WebSocket 服务器（Chrome Extension 连接）
     await this.bridge.start()
 
-    // 启动 HTTP 服务器（Claude Code 连接）
-    this.app.listen(this.httpPort, () => {
+    // 启动 HTTP 服务器（仅本机回环，供 Claude Code 连接）
+    this.app.listen(this.httpPort, '127.0.0.1', () => {
       console.error(`[MCP] Sync Assistant MCP Server started`)
-      console.error(`[MCP] HTTP Server: http://localhost:${this.httpPort}`)
-      console.error(`[MCP] Claude Code: http://localhost:${this.httpPort}/sse`)
-      console.error(`[MCP] Extension WS: ws://localhost:9527`)
+      console.error(`[MCP] HTTP Server: http://127.0.0.1:${this.httpPort}`)
+      console.error(`[MCP] Claude Code: http://127.0.0.1:${this.httpPort}/sse`)
+      console.error(`[MCP] Extension WS: ws://127.0.0.1:9527`)
     })
   }
 }

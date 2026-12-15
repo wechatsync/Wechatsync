@@ -83,11 +83,26 @@ class McpClient {
   }
 
   /**
-   * 设置服务器地址（支持远程桥接）
+   * 设置服务器地址（支持远程桥接，仅允许 ws:// 或 wss://）
    */
   setServerUrl(url: string): void {
-    this.serverUrl = url || DEFAULT_SERVER_URL
-    logger.debug(`Server URL set to ${this.serverUrl}`)
+    const trimmed = (url || '').trim()
+    if (!trimmed) {
+      this.serverUrl = DEFAULT_SERVER_URL
+      logger.debug(`Server URL reset to ${this.serverUrl}`)
+      return
+    }
+    try {
+      const parsed = new URL(trimmed)
+      if (parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:') {
+        logger.warn('Rejected non-WebSocket MCP server URL')
+        return
+      }
+      this.serverUrl = trimmed
+      logger.debug(`Server URL set to ${this.serverUrl}`)
+    } catch {
+      logger.warn('Rejected invalid MCP server URL')
+    }
   }
 
   /**
@@ -130,6 +145,14 @@ class McpClient {
         if (this.reconnectTimer) {
           clearTimeout(this.reconnectTimer)
           this.reconnectTimer = null
+        }
+        // 主动发送 token 握手认证，供新版桥接校验客户端身份
+        if (this.token) {
+          this.ws?.send(JSON.stringify({
+            id: 'auth',
+            method: 'auth',
+            token: this.token,
+          }))
         }
       }
 
@@ -262,7 +285,11 @@ class McpClient {
    */
   private async handleMessage(data: string): Promise<void> {
     try {
-      const message: RequestMessage = JSON.parse(data)
+      const message = JSON.parse(data) as RequestMessage & { result?: unknown; error?: unknown }
+      // 忽略服务端对客户端 auth 握手的响应包
+      if (!message.method) {
+        return
+      }
       logger.debug('Received:', message.method)
 
       let result: unknown
@@ -433,7 +460,9 @@ class McpClient {
         const platform = (params?.platform as string) || 'weibo'
 
         if (!uploadId) throw new Error('Missing uploadId')
-        if (!totalChunks) throw new Error('Missing totalChunks')
+        if (!Number.isInteger(totalChunks) || totalChunks <= 0 || totalChunks > 100) {
+          throw new Error('Invalid totalChunks (must be an integer between 1 and 100)')
+        }
         if (!mimeType) throw new Error('Missing mimeType')
 
         // 检查并发上传数
@@ -467,12 +496,17 @@ class McpClient {
         const data = params?.data as string
 
         if (!uploadId) throw new Error('Missing uploadId')
-        if (chunkIndex === undefined) throw new Error('Missing chunkIndex')
+        if (!Number.isInteger(chunkIndex) || chunkIndex < 0) {
+          throw new Error('Invalid chunkIndex')
+        }
         if (!data) throw new Error('Missing chunk data')
 
         const upload = this.pendingUploads.get(uploadId)
         if (!upload) {
           throw new Error(`Upload session not found: ${uploadId}`)
+        }
+        if (chunkIndex >= upload.totalChunks) {
+          throw new Error(`chunkIndex ${chunkIndex} out of bounds (total: ${upload.totalChunks})`)
         }
 
         // 存储分片

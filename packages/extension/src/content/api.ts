@@ -14,6 +14,7 @@
 
 import { htmlToMarkdownNative } from '@wechatsync/core'
 import { createLogger } from '../lib/logger'
+import { isTrustedWebOrigin, TRUSTED_WEB_ORIGINS_KEY } from '../lib/trusted-origins'
 
 const logger = createLogger('Wechatsync')
 
@@ -49,7 +50,7 @@ let currentAccounts: AccountStatus[] = [];
  */
 function sendToWindow(msg: Record<string, unknown>) {
   msg.callReturn = true;
-  window.postMessage(JSON.stringify(msg), '*');
+  window.postMessage(JSON.stringify(msg), window.location.origin);
 }
 
 /**
@@ -59,7 +60,7 @@ function sendTaskUpdate(task: Record<string, unknown>) {
   window.postMessage(JSON.stringify({
     method: 'taskUpdate',
     task,
-  }), '*');
+  }), window.location.origin);
 }
 
 /**
@@ -69,7 +70,7 @@ function sendConsoleLog(args: unknown) {
   window.postMessage(JSON.stringify({
     method: 'consoleLog',
     args,
-  }), '*');
+  }), window.location.origin);
 }
 
 /**
@@ -146,9 +147,44 @@ chrome.runtime.onMessage.addListener((message, _sender, _sendResponse) => {
  * 监听来自页面的消息
  */
 window.addEventListener('message', async (evt) => {
+  if (evt.source !== window || evt.origin !== window.location.origin) return;
   try {
     const action = JSON.parse(evt.data);
     if (!action.method) return;
+
+    // 仅允许受信任的站点调用 $syncer API（未授权的顶层页面在有用户交互时弹出独立授权小窗，允许后无缝继续本次调用）
+    let trusted = await isTrustedWebOrigin(evt.origin);
+    if (!trusted) {
+      if (window.top === window && ['getAccounts', 'addTask', 'magicCall'].includes(action.method)) {
+        const userActivation = (navigator as Navigator & {
+          userActivation?: { isActive?: boolean; hasBeenActive?: boolean }
+        }).userActivation;
+        // getAccounts 仅在即时点击手势时弹窗，避免第三方编辑器加载/轮询时意外弹窗；
+        // addTask / magicCall 在用户与页面交互过后即可触发授权窗
+        const userGesture = action.method === 'getAccounts'
+          ? Boolean(userActivation?.isActive)
+          : Boolean(userActivation?.isActive || userActivation?.hasBeenActive);
+        const authResp = await chrome.runtime
+          .sendMessage({ type: 'REQUEST_ORIGIN_AUTH', payload: { userGesture } })
+          .catch(() => ({ status: 'denied' }));
+
+        if (authResp?.status === 'trusted') {
+          trusted = true;
+        } else {
+          if (action.eventID) {
+            sendToWindow({
+              eventID: action.eventID,
+              result: action.method === 'getAccounts'
+                ? []
+                : { error: '该网站尚未授权，请在授权弹窗或插件设置中允许后再试' },
+            });
+          }
+          return;
+        }
+      } else {
+        return;
+      }
+    }
 
     // getAccounts - 获取已登录平台（任何页面可调用）
     if (action.method === 'getAccounts') {
@@ -287,10 +323,17 @@ window.addEventListener('message', async (evt) => {
   }
 });
 
+let apiInjected = false;
+
 /**
- * 注入 API 到页面（使用外部脚本文件，Manifest V3 兼容）
+ * 注入 API 到页面（顶层页面注入以便第三方编辑器检测 $syncer；iframe 仅受信任来源注入）
  */
-function injectAPI() {
+async function injectAPI() {
+  if (apiInjected) return;
+  if (window.top !== window && !(await isTrustedWebOrigin(window.location.origin))) {
+    return;
+  }
+  apiInjected = true;
   setTimeout(function() {
     const script = document.createElement('script');
     script.src = chrome.runtime.getURL('inject-api.js');
@@ -300,6 +343,13 @@ function injectAPI() {
     (document.head || document.documentElement).appendChild(script);
   }, 50);
 }
+
+// 监听白名单变更：用户将当前站点加入白名单后无需刷新即可注入 API
+chrome.storage.onChanged.addListener((changes, areaName) => {
+  if (areaName === 'local' && changes[TRUSTED_WEB_ORIGINS_KEY]) {
+    injectAPI();
+  }
+});
 
 // 页面加载后注入
 if (document.readyState === 'loading') {
