@@ -7,7 +7,6 @@
 - 🔒 优化插件与本地桥接安全性
 - ⚡ 优化 CLI/MCP 桥接与文章预处理超时稳定性
 - 🔧 修复微信公众号与掘金草稿封面未绑定、知乎 LaTeX 公式保留及公众号 200004 错误提示
-- 🔧 安装与更新不再自动弹出落地页
 
 感谢 @wkzMagician、@Marlin-Phone、@lizhong1989、@QIANLING-0831、@xiaoshuai1024、@Hazenix 的贡献
 
