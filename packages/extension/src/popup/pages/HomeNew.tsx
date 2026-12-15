@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { Settings, User, Clock, X, Download, Info } from 'lucide-react'
+import { Settings, User, Clock, X, Download, Info, ShieldAlert } from 'lucide-react'
 import { useSyncStore } from '../stores/sync'
 import { SettingsDrawer } from '../components/SettingsDrawer'
 import { SyncDialog } from '@/components/sync-dialog'
@@ -8,6 +8,8 @@ import type { Platform as DialogPlatform } from '@/components/sync-dialog'
 import { trackPageView, trackFeatureDiscovery } from '../../lib/analytics'
 import { createLogger } from '../../lib/logger'
 import { getCachedUpdateInfo, dismissUpdate, type UpdateCheckResult } from '../../lib/version-check'
+import type { PendingOriginRequest } from '../../lib/trusted-origins'
+import { isSafeHttpUrl } from '../../lib/sanitize'
 
 const logger = createLogger('HomeNew')
 
@@ -42,6 +44,7 @@ export function HomeNew() {
   const [allPlatforms, setAllPlatforms] = useState<DialogPlatform[]>([])
 
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null)
+  const [pendingOriginReq, setPendingOriginReq] = useState<PendingOriginRequest | null>(null)
   const [floatingEnabled, setFloatingEnabled] = useState(false)
   const [isFirstSync, setIsFirstSync] = useState(false)
   const [showShareTip, setShowShareTip] = useState(false)
@@ -74,6 +77,11 @@ export function HomeNew() {
       if (cached?.hasUpdate && cached.info) {
         setUpdateInfo(cached)
       }
+      chrome.runtime.sendMessage({ type: 'GET_PENDING_ORIGIN_REQUEST' })
+        .then((resp) => {
+          if (resp?.request) setPendingOriginReq(resp.request)
+        })
+        .catch(() => {})
     }
     init()
     trackPageView('home').catch(() => {})
@@ -105,6 +113,16 @@ export function HomeNew() {
       })
       window.close()
     }
+  }
+
+  const handleResolveOriginAuth = async (allow: boolean) => {
+    if (!pendingOriginReq) return
+    const origin = pendingOriginReq.origin
+    setPendingOriginReq(null)
+    await chrome.runtime.sendMessage({
+      type: 'RESOLVE_ORIGIN_AUTH',
+      payload: { origin, allow },
+    }).catch(() => {})
   }
 
   // Start sync with rate-limit check
@@ -162,6 +180,42 @@ export function HomeNew() {
         </nav>
       </header>
 
+      {/* Pending website authorization banner */}
+      {pendingOriginReq && (
+        <div className="px-4 pt-3">
+          <div className="bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 rounded-lg p-3 text-xs space-y-2">
+            <div className="flex items-start gap-2">
+              <ShieldAlert className="w-4 h-4 text-amber-600 dark:text-amber-400 flex-shrink-0 mt-0.5" />
+              <div className="min-w-0 flex-1">
+                <p className="font-medium text-amber-900 dark:text-amber-200">
+                  网站请求调用同步 API
+                </p>
+                <p className="font-mono text-amber-800 dark:text-amber-300 truncate mt-0.5">
+                  {pendingOriginReq.origin}
+                </p>
+                <p className="text-muted-foreground mt-1 leading-relaxed">
+                  允许后该网站可读取已登录平台并向草稿箱发起同步，可随时在「设置 → 网页 API 白名单」撤销。
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                onClick={() => handleResolveOriginAuth(false)}
+                className="px-2.5 py-1 rounded border border-border bg-background hover:bg-muted text-muted-foreground transition-colors"
+              >
+                拒绝
+              </button>
+              <button
+                onClick={() => handleResolveOriginAuth(true)}
+                className="px-2.5 py-1 rounded bg-primary text-primary-foreground hover:opacity-90 font-medium transition-opacity"
+              >
+                允许该网站
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Version update banner */}
       {updateInfo?.hasUpdate && updateInfo.info && (
         <div className="px-4 pt-3">
@@ -172,14 +226,16 @@ export function HomeNew() {
                 <span>新版本 v{updateInfo.info.version} 可用</span>
               </div>
               <div className="flex items-center gap-2">
-                <a
-                  href={updateInfo.info.downloadUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="text-blue-600 dark:text-blue-400 hover:underline font-medium"
-                >
-                  下载
-                </a>
+                {isSafeHttpUrl(updateInfo.info.downloadUrl) && (
+                  <a
+                    href={updateInfo.info.downloadUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="text-blue-600 dark:text-blue-400 hover:underline font-medium"
+                  >
+                    下载
+                  </a>
+                )}
                 <button
                   onClick={async () => {
                     if (updateInfo.info) {

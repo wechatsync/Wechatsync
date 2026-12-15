@@ -29,6 +29,7 @@ export function SyncDialogPage() {
   // Listen to messages from parent
   useEffect(() => {
     const handle = (event: MessageEvent) => {
+      if (event.source !== window.parent) return
       try {
         const data = typeof event.data === 'string' ? JSON.parse(event.data) : event.data
 

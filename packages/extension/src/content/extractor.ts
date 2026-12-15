@@ -17,8 +17,10 @@ import { htmlToMarkdownNative, type PreprocessConfig } from '@wechatsync/core'
 import { createLogger } from '../lib/logger'
 import { preprocessContentDOM, preprocessForPlatform, backupAndSimplifyCodeBlocks, restoreCodeBlocks, type PreprocessResult } from '../lib/content-processor'
 import { createSyncFab } from '../lib/fab'
+import { isSafeHttpUrl } from '../lib/sanitize'
 
 const logger = createLogger('Extractor')
+const EXTENSION_ORIGIN = new URL(chrome.runtime.getURL('')).origin
 
 interface ExtractedArticle {
   title: string
@@ -320,14 +322,15 @@ function extractFeishuDocx(blockMap: Record<string, any>): ExtractedArticle | nu
         if (isUnderline) html = `<u>${html}</u>`
       }
 
-      // 颜色/高亮用 span
+      // 颜色/高亮用 span（仅允许安全的 CSS 颜色值）
+      const safeCssColor = (val: string) => /^[#a-zA-Z0-9(),.%\s-]+$/.test(val)
       const styles: string[] = []
-      if (color) styles.push(`color:${color}`)
-      if (bgColor) styles.push(`background-color:${bgColor}`)
+      if (color && safeCssColor(color)) styles.push(`color:${escapeHtml(color)}`)
+      if (bgColor && safeCssColor(bgColor)) styles.push(`background-color:${escapeHtml(bgColor)}`)
       if (styles.length) html = `<span style="${styles.join(';')}">${html}</span>`
 
-      // 链接包裹在最外层
-      if (linkUrl) html = `<a href="${escapeHtml(linkUrl)}">${html}</a>`
+      // 链接包裹在最外层（过滤 javascript: 等危险协议）
+      if (linkUrl && isSafeHttpUrl(linkUrl)) html = `<a href="${escapeHtml(linkUrl)}">${html}</a>`
 
       htmlFragments.push(html)
     }
@@ -1032,6 +1035,7 @@ function openEditor(article: ExtractedArticle, platforms: any[], selectedPlatfor
 
   // 等待 iframe 准备好后发送数据
   const handleEditorReady = (event: MessageEvent) => {
+    if (event.origin !== EXTENSION_ORIGIN || event.source !== editorIframe?.contentWindow) return
     try {
       const data = typeof event.data === 'string' ? JSON.parse(event.data) : event.data
       if (data.type === 'EDITOR_READY') {
@@ -1061,14 +1065,14 @@ function sendDataToEditor(article: ExtractedArticle, platforms: any[], selectedP
       url: article.source.url,
       extractor: article.source.platform,
     },
-  }), '*')
+  }), EXTENSION_ORIGIN)
 
   // 发送平台数据（包含已选中的平台）
   editorIframe.contentWindow.postMessage(JSON.stringify({
     type: 'PLATFORMS_DATA',
     platforms,
     selectedPlatformIds, // 传递已选中的平台 ID
-  }), '*')
+  }), EXTENSION_ORIGIN)
 }
 
 /**
@@ -1121,6 +1125,7 @@ function preprocessForMultiplePlatformsLocal(
  * 监听编辑器消息
  */
 window.addEventListener('message', async (event) => {
+  if (event.origin !== EXTENSION_ORIGIN || !editorIframe || event.source !== editorIframe.contentWindow) return
   try {
     const data = parseWindowMessage(event.data)
     if (!data?.type) return
@@ -1229,7 +1234,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       type: 'SYNC_PROGRESS',
       result: message.result,
       syncId: message.syncId,
-    }), '*')
+    }), EXTENSION_ORIGIN)
   } else if (message.type === 'SYNC_DETAIL_PROGRESS') {
     // 转发详细进度到编辑器（带上 syncId）
     // 兼容两种格式：message.payload (from SYNC_ARTICLE) 或直接展开 (from START_SYNC_FROM_EDITOR)
@@ -1245,21 +1250,21 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       type: 'SYNC_DETAIL_PROGRESS',
       progress,
       syncId: message.syncId,
-    }), '*')
+    }), EXTENSION_ORIGIN)
   } else if (message.type === 'SYNC_COMPLETE') {
     // 同步完成（带上 syncId）
     editorIframe?.contentWindow?.postMessage(JSON.stringify({
       type: 'SYNC_COMPLETE',
       rateLimitWarning: message.rateLimitWarning,
       syncId: message.syncId,
-    }), '*')
+    }), EXTENSION_ORIGIN)
   } else if (message.type === 'SYNC_ERROR') {
     // 同步错误（带上 syncId）
     editorIframe?.contentWindow?.postMessage(JSON.stringify({
       type: 'SYNC_ERROR',
       error: message.error,
       syncId: message.syncId,
-    }), '*')
+    }), EXTENSION_ORIGIN)
   }
   return true
 })

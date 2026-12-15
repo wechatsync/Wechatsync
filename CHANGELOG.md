@@ -1,5 +1,17 @@
 # Changelog
 
+## v2.0.11 (2026-12-15)
+
+- 🆕 新增少数派（SSPAI）平台草稿同步（由 @wkzMagician 贡献）
+- 🆕 MCP Server 支持 Streamable HTTP 传输模式
+- 🔒 优化插件与本地桥接安全性
+- ⚡ 优化 CLI/MCP 桥接与文章预处理超时稳定性
+- 🔧 修复微信公众号与掘金草稿封面未绑定、知乎 LaTeX 公式保留及公众号 200004 错误提示
+
+感谢 @wkzMagician、@Marlin-Phone、@lizhong1989、@QIANLING-0831、@xiaoshuai1024、@Hazenix 的贡献
+
+---
+
 ## v2.0.10 (2026-11-30)
 
 - 🆕 新增阿里云开发者社区（由 @Hazenix 贡献）

@@ -470,7 +470,26 @@ async function startSSEMode() {
 
   const server = createServer()
   const app = express()
+  const httpHost = process.env.SYNC_HTTP_HOST || '127.0.0.1'
   let transport: SSEServerTransport | null = null
+
+  // 防跨站请求劫持：若请求携带 Origin，仅放行本机来源
+  app.use((req: Request, res: Response, next) => {
+    const origin = req.headers.origin
+    if (origin) {
+      try {
+        const parsed = new URL(origin)
+        if (!['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname)) {
+          res.status(403).json({ error: 'Forbidden origin' })
+          return
+        }
+      } catch {
+        res.status(403).json({ error: 'Invalid origin' })
+        return
+      }
+    }
+    next()
+  })
 
   // SSE 端点
   app.get('/sse', async (req: Request, res: Response) => {
@@ -510,11 +529,11 @@ async function startSSEMode() {
     })
   })
 
-  app.listen(HTTP_PORT, () => {
+  app.listen(HTTP_PORT, httpHost, () => {
     console.error('[MCP] Sync Assistant started (SSE mode)')
-    console.error(`[MCP] HTTP Server: http://localhost:${HTTP_PORT}`)
-    console.error(`[MCP] Claude Code: http://localhost:${HTTP_PORT}/sse`)
-    console.error(`[MCP] Extension WebSocket: ws://localhost:${WS_PORT}`)
+    console.error(`[MCP] HTTP Server: http://${httpHost}:${HTTP_PORT}`)
+    console.error(`[MCP] Claude Code: http://${httpHost}:${HTTP_PORT}/sse`)
+    console.error(`[MCP] Extension WebSocket: ws://127.0.0.1:${WS_PORT}`)
   })
 }
 

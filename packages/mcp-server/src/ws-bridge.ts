@@ -7,11 +7,26 @@
  */
 import { WebSocketServer, WebSocket } from 'ws'
 import http from 'http'
+import crypto from 'crypto'
 import type { RequestMessage, ResponseMessage } from './types.js'
 import { resolveToken, runBrowserPairing } from './config.js'
 
 // WebSocket 状态常量 (readyState: 1 = OPEN)
 const WS_OPEN = WebSocket.OPEN
+const LOOPBACK_HOST = '127.0.0.1'
+const MAX_HTTP_BODY_BYTES = 25 * 1024 * 1024
+
+function tokensEqual(a: string, b: string): boolean {
+  if (!a || !b) return false
+  const bufA = Buffer.from(a)
+  const bufB = Buffer.from(b)
+  if (bufA.length !== bufB.length) return false
+  return crypto.timingSafeEqual(bufA, bufB)
+}
+
+function isLoopbackAddress(addr?: string): boolean {
+  return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1'
+}
 
 interface PrimaryStatus {
   connected: boolean
@@ -110,46 +125,120 @@ export class ExtensionBridge {
   }
 
   /**
-   * 启动 WebSocket 服务器 + HTTP API
+   * 启动 WebSocket 服务器 + HTTP API（仅监听 127.0.0.1）
    */
   private startServer(): Promise<void> {
     return new Promise((resolve, reject) => {
       try {
-        this.wss = new WebSocketServer({ port: this.port })
+        this.wss = new WebSocketServer({
+          host: LOOPBACK_HOST,
+          port: this.port,
+          verifyClient: (info: { origin?: string; req: http.IncomingMessage }, cb: (res: boolean, code?: number, message?: string) => void) => {
+            const origin = info.origin || info.req.headers.origin
+            // 拒绝来自普通网页的跨站 WebSocket 连接；允许 chrome-extension:// 或无 Origin（本地进程/测试）
+            if (origin && !origin.startsWith('chrome-extension://')) {
+              cb(false, 403, 'Forbidden origin')
+              return
+            }
+            cb(true)
+          },
+        })
 
         this.wss.on('listening', () => {
-          if (!this.silent) console.error(`[Bridge] WebSocket server listening on port ${this.port}`)
+          if (!this.silent) console.error(`[Bridge] WebSocket server listening on ${LOOPBACK_HOST}:${this.port}`)
           // WebSocket 启动成功后，启动 HTTP API
           this.startHttpApi()
             .then(resolve)
             .catch(reject)
         })
 
-        this.wss.on('connection', (ws: any) => {
-          if (!this.silent) console.error('[Bridge] Extension connected')
-          // 若存在旧半死连接，先强制关闭避免僵尸句柄残留
-          if (this.client && this.client !== ws) {
-            try {
-              this.client.terminate()
-            } catch {
-              // ignore
-            }
-          }
-          this.client = ws
-          this.missedHeartbeats = 0
-          this.startHeartbeat()
+        this.wss.on('connection', (ws: any, req: http.IncomingMessage) => {
+          const origin = req.headers.origin || ''
+          const isLegacyExtensionOrigin = origin.startsWith('chrome-extension://') && isLoopbackAddress(req.socket?.remoteAddress)
+          let authenticated = false
+          let legacyTimer: NodeJS.Timeout | null = null
+          let authTimeout: NodeJS.Timeout | null = null
 
-          // 通知等待连接的 Promise
-          for (const resolver of this.connectionResolvers) {
-            resolver()
+          const acceptClient = () => {
+            if (authenticated) return
+            authenticated = true
+            if (legacyTimer) { clearTimeout(legacyTimer); legacyTimer = null }
+            if (authTimeout) { clearTimeout(authTimeout); authTimeout = null }
+
+            if (!this.silent) console.error('[Bridge] Extension connected')
+            // 若存在旧半死连接，先强制关闭避免僵尸句柄残留
+            if (this.client && this.client !== ws) {
+              try {
+                this.client.terminate()
+              } catch {
+                // ignore
+              }
+            }
+            this.client = ws
+            this.missedHeartbeats = 0
+            this.startHeartbeat()
+
+            // 通知等待连接的 Promise
+            for (const resolver of this.connectionResolvers) {
+              resolver()
+            }
+            this.connectionResolvers = []
           }
-          this.connectionResolvers = []
+
+          const effectiveToken = this.getEffectiveToken()
+          if (!effectiveToken) {
+            // 未配对/无 token 时允许本机扩展接入（扩展端仍会在每次 RPC 校验 token）
+            if (isLegacyExtensionOrigin) {
+              acceptClient()
+            }
+          } else if (isLegacyExtensionOrigin) {
+            // 兼容旧版未实现 auth 握手的本机扩展：300ms 内未收到 auth 包则回退放行
+            legacyTimer = setTimeout(() => {
+              if (!authenticated && ws.readyState === WS_OPEN) {
+                acceptClient()
+              }
+            }, 300)
+          } else {
+            // 非 chrome-extension:// 来源必须在 3s 内完成 token 认证
+            authTimeout = setTimeout(() => {
+              if (!authenticated) {
+                ws.close(1008, 'Authentication timeout')
+              }
+            }, 3000)
+          }
 
           ws.on('message', (data: any) => {
-            this.handleMessage(data.toString())
+            const text = data.toString()
+            if (!authenticated) {
+              try {
+                const msg = JSON.parse(text)
+                if (msg?.method === 'auth') {
+                  const expected = this.getEffectiveToken()
+                  if (expected && typeof msg.token === 'string' && tokensEqual(msg.token, expected)) {
+                    acceptClient()
+                    ws.send(JSON.stringify({ id: msg.id, result: { ok: true } }))
+                  } else {
+                    if (legacyTimer) { clearTimeout(legacyTimer); legacyTimer = null }
+                    if (authTimeout) { clearTimeout(authTimeout); authTimeout = null }
+                    ws.close(1008, 'Invalid token')
+                  }
+                  return
+                }
+              } catch {
+                ws.close(1008, 'Malformed auth message')
+                return
+              }
+              if (!isLegacyExtensionOrigin) {
+                ws.close(1008, 'Authentication required')
+                return
+              }
+            }
+            this.handleMessage(text)
           })
 
           ws.on('close', () => {
+            if (legacyTimer) { clearTimeout(legacyTimer); legacyTimer = null }
+            if (authTimeout) { clearTimeout(authTimeout); authTimeout = null }
             if (this.client === ws) {
               if (!this.silent) console.error('[Bridge] Extension disconnected')
               this.client = null
@@ -172,22 +261,11 @@ export class ExtensionBridge {
   }
 
   /**
-   * 启动 HTTP API 服务器（供其他 MCP 实例调用）
+   * 启动 HTTP API 服务器（仅监听 127.0.0.1，供本机其他 MCP/CLI 实例转发调用）
    */
   private startHttpApi(): Promise<void> {
     return new Promise((resolve, reject) => {
       this.httpServer = http.createServer(async (req, res) => {
-        // CORS headers
-        res.setHeader('Access-Control-Allow-Origin', '*')
-        res.setHeader('Access-Control-Allow-Methods', 'POST, GET, OPTIONS')
-        res.setHeader('Access-Control-Allow-Headers', 'Content-Type')
-
-        if (req.method === 'OPTIONS') {
-          res.writeHead(200)
-          res.end()
-          return
-        }
-
         if (req.method === 'GET' && req.url === '/status') {
           res.writeHead(200, { 'Content-Type': 'application/json' })
           res.end(JSON.stringify({
@@ -201,9 +279,29 @@ export class ExtensionBridge {
         }
 
         if (req.method === 'POST' && req.url === '/request') {
+          const expectedToken = this.getEffectiveToken()
+          const rawHeader = req.headers['x-wechatsync-token']
+          const providedToken = Array.isArray(rawHeader) ? rawHeader[0] : (rawHeader || '')
+          if (!expectedToken || !tokensEqual(providedToken, expectedToken)) {
+            res.writeHead(401, { 'Content-Type': 'application/json' })
+            res.end(JSON.stringify({ error: 'Unauthorized: missing or invalid token' }))
+            return
+          }
+
           let body = ''
-          req.on('data', chunk => body += chunk)
+          let tooLarge = false
+          req.on('data', (chunk: Buffer | string) => {
+            if (tooLarge) return
+            body += chunk
+            if (Buffer.byteLength(body) > MAX_HTTP_BODY_BYTES) {
+              tooLarge = true
+              res.writeHead(413, { 'Content-Type': 'application/json' })
+              res.end(JSON.stringify({ error: 'Payload too large' }))
+              req.destroy()
+            }
+          })
           req.on('end', async () => {
+            if (tooLarge) return
             try {
               const { method, params } = JSON.parse(body)
               const result = await this.requestInternal(method, params)
@@ -222,8 +320,8 @@ export class ExtensionBridge {
       })
 
       const httpPort = this.port + 1
-      this.httpServer.listen(httpPort, () => {
-        if (!this.silent) console.error(`[Bridge] HTTP API listening on port ${httpPort}`)
+      this.httpServer.listen(httpPort, LOOPBACK_HOST, () => {
+        if (!this.silent) console.error(`[Bridge] HTTP API listening on ${LOOPBACK_HOST}:${httpPort}`)
         resolve()
       })
 
@@ -444,7 +542,7 @@ export class ExtensionBridge {
   private async checkPrimaryHealth(): Promise<PrimaryStatus> {
     return new Promise((resolve) => {
       const options = {
-        hostname: 'localhost',
+        hostname: LOOPBACK_HOST,
         port: this.port + 1,
         path: '/status',
         method: 'GET',
@@ -614,15 +712,20 @@ export class ExtensionBridge {
   private requestViaHttp<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T> {
     return new Promise((resolve, reject) => {
       const data = JSON.stringify({ method, params })
+      const headers: Record<string, string | number> = {
+        'Content-Type': 'application/json',
+        'Content-Length': Buffer.byteLength(data),
+      }
+      const token = this.getEffectiveToken()
+      if (token) {
+        headers['X-Wechatsync-Token'] = token
+      }
       const options = {
-        hostname: 'localhost',
+        hostname: LOOPBACK_HOST,
         port: this.port + 1,
         path: '/request',
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Content-Length': Buffer.byteLength(data)
-        }
+        headers,
       }
 
       const req = http.request(options, (res) => {

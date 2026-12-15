@@ -4,6 +4,7 @@ import { ArrowLeft, CheckCircle, XCircle, ExternalLink, Clock, Trash2, ImageIcon
 import { useSyncStore } from '../stores/sync'
 import { Button } from '../components/ui/Button'
 import { trackPageView } from '../../lib/analytics'
+import { isSafeHttpUrl } from '../../lib/sanitize'
 
 export function HistoryPage() {
   const navigate = useNavigate()
@@ -173,7 +174,7 @@ export function HistoryPage() {
                         {!result.success && result.error && (
                           <span className="opacity-60 truncate max-w-[80px]">: {result.error}</span>
                         )}
-                        {result.postUrl && (
+                        {result.postUrl && isSafeHttpUrl(result.postUrl) && (
                           <a
                             href={result.postUrl}
                             target="_blank"

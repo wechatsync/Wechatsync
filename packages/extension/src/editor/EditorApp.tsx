@@ -4,6 +4,7 @@ import { cn } from '@/lib/utils'
 import { SyncDialog } from '@/components/sync-dialog'
 import type { Platform, SyncResult, PlatformProgress } from '@/components/sync-dialog/types'
 import { createLogger } from '../lib/logger'
+import { sanitizeHtml, isSafeHttpUrl } from '../lib/sanitize'
 
 const logger = createLogger('Editor')
 
@@ -48,6 +49,7 @@ export function EditorApp() {
   // Receive messages from parent window
   useEffect(() => {
     const handleMessage = (event: MessageEvent) => {
+      if (event.source !== window.parent) return
       try {
         const data = typeof event.data === 'string' ? JSON.parse(event.data) : event.data
 
@@ -63,9 +65,15 @@ export function EditorApp() {
         logger.debug('Received message:', data)
 
         if (data.type === 'ARTICLE_DATA') {
-          setArticle(data.article)
-          if (contentRef.current && data.article.content) {
-            contentRef.current.innerHTML = data.article.content
+          const safeContent = sanitizeHtml(data.article?.content || '')
+          const safeArticle = {
+            ...data.article,
+            content: safeContent,
+            cover: isSafeHttpUrl(data.article?.cover) ? data.article.cover : undefined,
+          }
+          setArticle(safeArticle)
+          if (contentRef.current && safeContent) {
+            contentRef.current.innerHTML = safeContent
           }
         } else if (data.type === 'PLATFORMS_DATA') {
           setPlatforms(data.platforms)

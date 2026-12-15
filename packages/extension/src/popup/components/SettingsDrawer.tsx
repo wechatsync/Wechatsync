@@ -1,9 +1,19 @@
 import { useState, useEffect, useRef } from 'react'
-import { X, Plug, PlugZap, Plus, Trash2, ChevronRight, ArrowLeft, Eye, EyeOff } from 'lucide-react'
+import { X, Plug, PlugZap, Plus, Trash2, ChevronRight, ArrowLeft, Eye, EyeOff, ShieldCheck } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { trackFeatureDiscovery } from '../../lib/analytics'
+import {
+  TRUSTED_WEB_ORIGINS_KEY,
+  normalizeWebOrigin,
+  isBuiltInTrustedOrigin,
+} from '../../lib/trusted-origins'
 
 const HIDDEN_PLATFORMS_KEY = 'hiddenPlatforms'
+const BUILTIN_DISPLAY_ORIGINS = [
+  'https://www.wechatsync.com',
+  'https://developer.wechatsync.com',
+  'http://localhost / 127.0.0.1',
+]
 
 interface SettingsDrawerProps {
   open: boolean
@@ -17,7 +27,7 @@ interface PlatformInfo {
   isAuthenticated: boolean
 }
 
-type DrawerView = 'main' | 'platforms'
+type DrawerView = 'main' | 'platforms' | 'trusted-origins'
 
 interface McpStatus {
   enabled: boolean
@@ -44,6 +54,9 @@ export function SettingsDrawer({ open, onClose }: SettingsDrawerProps) {
   const serverUrlTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const [allPlatforms, setAllPlatforms] = useState<PlatformInfo[]>([])
   const [hiddenPlatforms, setHiddenPlatforms] = useState<Set<string>>(new Set())
+  const [trustedOrigins, setTrustedOrigins] = useState<string[]>([])
+  const [originInput, setOriginInput] = useState('')
+  const [originError, setOriginError] = useState('')
   const [view, setView] = useState<DrawerView>('main')
 
   // 获取状态
@@ -98,6 +111,10 @@ export function SettingsDrawer({ open, onClose }: SettingsDrawerProps) {
     })
     chrome.storage.local.get(HIDDEN_PLATFORMS_KEY, (result) => {
       setHiddenPlatforms(new Set(result[HIDDEN_PLATFORMS_KEY] || []))
+    })
+    chrome.storage.local.get(TRUSTED_WEB_ORIGINS_KEY, (result) => {
+      const list = result[TRUSTED_WEB_ORIGINS_KEY]
+      setTrustedOrigins(Array.isArray(list) ? list : [])
     })
   }, [open])
 
@@ -207,6 +224,43 @@ export function SettingsDrawer({ open, onClose }: SettingsDrawerProps) {
     chrome.storage.local.set({ [HIDDEN_PLATFORMS_KEY]: Array.from(all) })
   }
 
+  // 添加受信任网页 API 来源
+  const addTrustedOrigin = async () => {
+    const normalized = normalizeWebOrigin(originInput)
+    if (!normalized) {
+      setOriginError('请输入有效的网址或域名，如 https://example.com')
+      return
+    }
+    if (isBuiltInTrustedOrigin(normalized)) {
+      setOriginError('该域名已在内置白名单中')
+      return
+    }
+    const storage = await chrome.storage.local.get(TRUSTED_WEB_ORIGINS_KEY)
+    const current: string[] = Array.isArray(storage[TRUSTED_WEB_ORIGINS_KEY])
+      ? storage[TRUSTED_WEB_ORIGINS_KEY]
+      : []
+    if (current.includes(normalized)) {
+      setOriginError('该域名已在白名单中')
+      return
+    }
+    const updated = [...current, normalized]
+    await chrome.storage.local.set({ [TRUSTED_WEB_ORIGINS_KEY]: updated })
+    setTrustedOrigins(updated)
+    setOriginInput('')
+    setOriginError('')
+  }
+
+  // 移除受信任网页 API 来源
+  const removeTrustedOrigin = async (origin: string) => {
+    const storage = await chrome.storage.local.get(TRUSTED_WEB_ORIGINS_KEY)
+    const current: string[] = Array.isArray(storage[TRUSTED_WEB_ORIGINS_KEY])
+      ? storage[TRUSTED_WEB_ORIGINS_KEY]
+      : []
+    const updated = current.filter(item => item !== origin)
+    await chrome.storage.local.set({ [TRUSTED_WEB_ORIGINS_KEY]: updated })
+    setTrustedOrigins(updated)
+  }
+
   // 删除 CMS 账户
   const deleteCmsAccount = async (id: string) => {
     // 直接从 storage 读取最新数据，避免多窗口操作时覆盖
@@ -298,6 +352,94 @@ export function SettingsDrawer({ open, onClose }: SettingsDrawerProps) {
                     </div>
                   )
                 })}
+              </div>
+            </div>
+          </>
+        ) : view === 'trusted-origins' ? (
+          <>
+            {/* 网页 API 白名单子页 头部 */}
+            <div className="flex items-center gap-2 p-4 border-b">
+              <button
+                onClick={() => { setView('main'); setOriginError('') }}
+                className="p-1 rounded hover:bg-muted"
+              >
+                <ArrowLeft className="w-4 h-4" />
+              </button>
+              <h2 className="font-semibold flex-1">网页 API 白名单</h2>
+            </div>
+
+            {/* 网页 API 白名单子页 内容 */}
+            <div className="p-4 space-y-4 overflow-y-auto h-[calc(100%-57px)]">
+              <p className="text-xs text-muted-foreground leading-relaxed">
+                仅白名单内的网页可通过 <code className="px-1 py-0.5 bg-muted rounded">$syncer</code> API 读取已登录平台或发起同步，防止任意网页静默操作账号。
+              </p>
+
+              {/* 添加域名 */}
+              <div className="space-y-1.5">
+                <div className="flex gap-1.5">
+                  <input
+                    type="text"
+                    value={originInput}
+                    onChange={(e) => {
+                      setOriginInput(e.target.value)
+                      if (originError) setOriginError('')
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') addTrustedOrigin()
+                    }}
+                    placeholder="https://example.com"
+                    className="flex-1 bg-background px-2.5 py-1.5 rounded border border-border text-xs font-mono focus:outline-none focus:ring-1 focus:ring-primary"
+                  />
+                  <button
+                    onClick={addTrustedOrigin}
+                    className="px-3 py-1.5 rounded bg-primary text-primary-foreground text-xs font-medium hover:opacity-90 flex-shrink-0"
+                  >
+                    添加
+                  </button>
+                </div>
+                {originError && (
+                  <p className="text-xs text-destructive">{originError}</p>
+                )}
+              </div>
+
+              {/* 自定义白名单 */}
+              <div className="space-y-2">
+                <h3 className="text-xs font-medium text-muted-foreground">
+                  已授权网站 ({trustedOrigins.length})
+                </h3>
+                {trustedOrigins.length === 0 ? (
+                  <p className="text-xs text-muted-foreground text-center py-3 bg-muted/30 rounded-lg">
+                    暂无自定义网站
+                  </p>
+                ) : (
+                  <div className="space-y-1.5">
+                    {trustedOrigins.map(origin => (
+                      <div key={origin} className="flex items-center justify-between px-2.5 py-2 bg-muted/50 rounded-lg gap-2">
+                        <span className="text-xs font-mono truncate flex-1">{origin}</span>
+                        <button
+                          onClick={() => removeTrustedOrigin(origin)}
+                          className="p-1 text-muted-foreground hover:text-destructive flex-shrink-0"
+                          title="移除"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* 内置受信任来源 */}
+              <div className="space-y-2">
+                <h3 className="text-xs font-medium text-muted-foreground">内置受信任来源</h3>
+                <div className="space-y-1.5">
+                  {BUILTIN_DISPLAY_ORIGINS.map(origin => (
+                    <div key={origin} className="flex items-center gap-2 px-2.5 py-1.5 bg-muted/30 rounded-lg text-muted-foreground">
+                      <ShieldCheck className="w-3.5 h-3.5 text-green-600 flex-shrink-0" />
+                      <span className="text-xs font-mono truncate">{origin}</span>
+                    </div>
+                  ))}
+                </div>
               </div>
             </div>
           </>
@@ -456,6 +598,21 @@ export function SettingsDrawer({ open, onClose }: SettingsDrawerProps) {
                     )} />
                   </button>
                 </div>
+
+                <button
+                  onClick={() => setView('trusted-origins')}
+                  className="flex items-center justify-between w-full p-3 bg-muted/50 rounded-lg hover:bg-muted transition-colors"
+                >
+                  <div className="text-left">
+                    <p className="text-sm font-medium">网页 API 白名单</p>
+                    <p className="text-xs text-muted-foreground">
+                      {trustedOrigins.length > 0
+                        ? `已自定义 ${trustedOrigins.length} 个受信任网站`
+                        : '管理允许调用 $syncer 的第三方网站'}
+                    </p>
+                  </div>
+                  <ChevronRight className="w-4 h-4 text-muted-foreground flex-shrink-0" />
+                </button>
               </div>
 
               {/* CMS 账户 */}

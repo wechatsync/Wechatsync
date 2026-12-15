@@ -590,10 +590,14 @@ export function runBrowserPairing(
     let pairUrl = ''
 
     const server = http.createServer((req, res) => {
-      // 仅允许本机请求与回调 CORS（供 chrome-extension:// background POST 调用）
-      res.setHeader('Access-Control-Allow-Origin', '*')
-      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type')
+      // 仅对扩展来源或本机回环页开放 CORS，防止任意网页跨域读取 /pair 页面中的 nonce
+      const reqOrigin = req.headers.origin
+      if (reqOrigin && (reqOrigin.startsWith('chrome-extension://') || reqOrigin.startsWith('http://127.0.0.1:'))) {
+        res.setHeader('Access-Control-Allow-Origin', reqOrigin)
+        res.setHeader('Vary', 'Origin')
+        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
+        res.setHeader('Access-Control-Allow-Headers', 'Content-Type')
+      }
 
       if (req.method === 'OPTIONS') {
         res.writeHead(200)
