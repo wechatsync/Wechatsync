@@ -165,20 +165,9 @@ export interface PlatformArticleOverride {
 
 const RESERVED_OVERRIDE_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
 
-export const MIN_EXTENSION_VERSION_FOR_OVERRIDES = '2.0.12'
-
-export function compareSemver(a: string, b: string): number {
-  const pa = a.split('.').map(n => parseInt(n, 10) || 0)
-  const pb = b.split('.').map(n => parseInt(n, 10) || 0)
-  for (let i = 0; i < 3; i++) {
-    if ((pa[i] || 0) > (pb[i] || 0)) return 1
-    if ((pa[i] || 0) < (pb[i] || 0)) return -1
-  }
-  return 0
-}
-
 /**
- * 校验已连接的扩展是否支持 platformOverrides / raw（通过 capabilities 协商或版本号 >= 2.0.12）
+ * 校验已连接的扩展是否支持 platformOverrides / raw（仅通过 ping 返回的 capabilities 协商）
+ * ping 失败（null/undefined）视为临时断连/唤醒超时，返回可重试的 EXTENSION_OFFLINE。
  */
 export function checkExtensionSupportsOverrides(pingResult: {
   version?: string
@@ -188,12 +177,25 @@ export function checkExtensionSupportsOverrides(pingResult: {
   error?: string
   errorDetail?: AgentErrorInfo
 } {
-  const caps = Array.isArray(pingResult?.capabilities) ? pingResult.capabilities : []
-  const version = pingResult?.version
-  if (caps.includes('platformOverrides') || (version && compareSemver(version, MIN_EXTENSION_VERSION_FOR_OVERRIDES) >= 0)) {
+  if (!pingResult) {
+    const msg = '浏览器插件连接暂未响应（ping 超时或正在唤醒），请稍后重试'
+    return {
+      supported: false,
+      error: msg,
+      errorDetail: {
+        code: 'EXTENSION_OFFLINE',
+        message: msg,
+        recoverable: true,
+        agent_hint: 'The Chrome/Edge extension did not respond to ping (may be waking up). Wait a moment and retry.',
+      },
+    }
+  }
+  const caps = Array.isArray(pingResult.capabilities) ? pingResult.capabilities : []
+  if (caps.includes('platformOverrides')) {
     return { supported: true }
   }
-  const msg = `当前浏览器插件版本 (${version || '未知'}) 不支持 platformOverrides / raw，请升级插件至 v${MIN_EXTENSION_VERSION_FOR_OVERRIDES}+ 后重试`
+  const version = pingResult.version
+  const msg = `当前浏览器插件版本 (${version || '未知'}) 不支持 platformOverrides / raw，请升级插件后重试`
   return {
     supported: false,
     error: msg,
@@ -203,9 +205,8 @@ export function checkExtensionSupportsOverrides(pingResult: {
       recoverable: false,
       meta: {
         current_version: version || 'unknown',
-        min_version: MIN_EXTENSION_VERSION_FOR_OVERRIDES,
       },
-      agent_hint: `Tell the user to update the WechatSync Chrome/Edge extension to v${MIN_EXTENSION_VERSION_FOR_OVERRIDES}+ before using platformOverrides or raw mode.`,
+      agent_hint: 'Tell the user to update the WechatSync Chrome/Edge extension to a version supporting platformOverrides / raw.',
     },
   }
 }

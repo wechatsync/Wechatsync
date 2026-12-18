@@ -48,14 +48,17 @@ test('splitPlatformsByPreflight ignores Object.prototype keys like constructor',
   assert.equal(rejectedResults.length, 0)
 })
 
-test('checkExtensionSupportsOverrides rejects older extension and accepts capability or >= 2.0.12', () => {
-  const oldExt = checkExtensionSupportsOverrides({ version: '2.0.11' })
+test('checkExtensionSupportsOverrides relies solely on capabilities and treats ping failure as recoverable offline', () => {
+  const pingFailed = checkExtensionSupportsOverrides(null)
+  assert.equal(pingFailed.supported, false)
+  assert.equal(pingFailed.errorDetail?.code, 'EXTENSION_OFFLINE')
+  assert.equal(pingFailed.errorDetail?.recoverable, true)
+
+  const oldExt = checkExtensionSupportsOverrides({ version: '2.0.12' })
   assert.equal(oldExt.supported, false)
   assert.equal(oldExt.errorDetail?.code, 'EXTENSION_OUTDATED')
+  assert.equal(oldExt.errorDetail?.recoverable, false)
 
   const capExt = checkExtensionSupportsOverrides({ version: '2.0.11', capabilities: ['platformOverrides', 'raw'] })
   assert.equal(capExt.supported, true)
-
-  const newExt = checkExtensionSupportsOverrides({ version: '2.0.12' })
-  assert.equal(newExt.supported, true)
 })

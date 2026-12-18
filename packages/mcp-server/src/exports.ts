@@ -15,8 +15,6 @@ export {
 } from './config.js'
 export {
   PLATFORM_TITLE_LIMITS,
-  MIN_EXTENSION_VERSION_FOR_OVERRIDES,
-  compareSemver,
   checkExtensionSupportsOverrides,
   resolveArticleLocalImages,
   splitPlatformsByPreflight,
