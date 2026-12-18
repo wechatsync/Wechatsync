@@ -15,6 +15,7 @@ export interface AgentErrorInfo {
     | 'LOCAL_IMAGE_NOT_FOUND'
     | 'AUTH_EXPIRED'
     | 'EXTENSION_OFFLINE'
+    | 'EXTENSION_OUTDATED'
     | 'RATE_LIMITED'
     | 'SYNC_FAILED'
   message: string
@@ -163,6 +164,51 @@ export interface PlatformArticleOverride {
 }
 
 const RESERVED_OVERRIDE_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+
+export const MIN_EXTENSION_VERSION_FOR_OVERRIDES = '2.0.12'
+
+export function compareSemver(a: string, b: string): number {
+  const pa = a.split('.').map(n => parseInt(n, 10) || 0)
+  const pb = b.split('.').map(n => parseInt(n, 10) || 0)
+  for (let i = 0; i < 3; i++) {
+    if ((pa[i] || 0) > (pb[i] || 0)) return 1
+    if ((pa[i] || 0) < (pb[i] || 0)) return -1
+  }
+  return 0
+}
+
+/**
+ * 校验已连接的扩展是否支持 platformOverrides / raw（通过 capabilities 协商或版本号 >= 2.0.12）
+ */
+export function checkExtensionSupportsOverrides(pingResult: {
+  version?: string
+  capabilities?: string[]
+} | null | undefined): {
+  supported: boolean
+  error?: string
+  errorDetail?: AgentErrorInfo
+} {
+  const caps = Array.isArray(pingResult?.capabilities) ? pingResult.capabilities : []
+  const version = pingResult?.version
+  if (caps.includes('platformOverrides') || (version && compareSemver(version, MIN_EXTENSION_VERSION_FOR_OVERRIDES) >= 0)) {
+    return { supported: true }
+  }
+  const msg = `当前浏览器插件版本 (${version || '未知'}) 不支持 platformOverrides / raw，请升级插件至 v${MIN_EXTENSION_VERSION_FOR_OVERRIDES}+ 后重试`
+  return {
+    supported: false,
+    error: msg,
+    errorDetail: {
+      code: 'EXTENSION_OUTDATED',
+      message: msg,
+      recoverable: false,
+      meta: {
+        current_version: version || 'unknown',
+        min_version: MIN_EXTENSION_VERSION_FOR_OVERRIDES,
+      },
+      agent_hint: `Tell the user to update the WechatSync Chrome/Edge extension to v${MIN_EXTENSION_VERSION_FOR_OVERRIDES}+ before using platformOverrides or raw mode.`,
+    },
+  }
+}
 
 function getSafeOverride(
   overrides: Record<string, PlatformArticleOverride> | undefined,

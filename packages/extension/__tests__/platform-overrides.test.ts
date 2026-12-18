@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+vi.unmock('@wechatsync/core')
+
 const mockGetPreprocessConfigs = vi.fn((platforms: string[]) =>
   Object.fromEntries(platforms.map(p => [p, {}]))
 )
@@ -149,5 +151,33 @@ describe('performSync platformOverrides & raw mode', () => {
 
     expect(mockGetPreprocessConfigs).not.toHaveBeenCalled()
     expect(browser.tabs.sendMessage).not.toHaveBeenCalled()
+  })
+
+  it('runs platform DOM preprocessing for markdown-only override by default (preserves weixin list normalization)', async () => {
+    browser.tabs.sendMessage.mockResolvedValue({
+      platformContents: { weixin: { html: '<p>md-preprocessed</p>', markdown: '- item' } },
+    })
+
+    await performSync(
+      {
+        title: 'Base',
+        html: '<p>base html</p>',
+        platformOverrides: {
+          weixin: { markdown: '- item 1\n- item 2' },
+        },
+      },
+      ['weixin'],
+      { skipHistory: true }
+    )
+
+    expect(browser.tabs.sendMessage).toHaveBeenCalledWith(
+      1,
+      expect.objectContaining({
+        type: 'PREPROCESS_FOR_PLATFORMS',
+        payload: expect.objectContaining({
+          platforms: ['weixin'],
+        }),
+      })
+    )
   })
 })

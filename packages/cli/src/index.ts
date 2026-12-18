@@ -18,6 +18,7 @@ import juice from 'juice'
 import {
   ExtensionBridge,
   resolveToken,
+  checkExtensionSupportsOverrides,
   resolveArticleLocalImages,
   splitPlatformsByPreflight,
   enrichSyncResult,
@@ -815,7 +816,8 @@ program
         ...(ovMedia.content !== undefined ? { html: ovMedia.content, content: ovMedia.content } : {}),
         ...(ovMedia.cover ? { cover: ovMedia.cover } : {}),
         ...(ovParsed.summary ? { summary: ovParsed.summary } : {}),
-        raw: true,
+        // HTML 覆盖默认跳过格式归一保留排版；纯 Markdown 覆盖默认走平台预处理（可用 --raw 跳过）
+        raw: ovParsed.format === 'html' || isRaw,
       }
       overrideMeta[pid] = {
         file: path.basename(ovPath),
@@ -829,11 +831,11 @@ program
       ? options.platforms.split(',').map((p: string) => p.trim().toLowerCase()).filter(Boolean)
       : (!file && hasOverrides ? Object.keys(platformOverrides) : ['zhihu', 'juejin'])
 
-    if (hasOverrides && options.platforms) {
+    if (hasOverrides) {
       const platformSet = new Set(platforms)
       const unusedOverrides = Object.keys(platformOverrides).filter((pid) => !platformSet.has(pid))
       if (unusedOverrides.length > 0) {
-        const err = `--override 指定了不在 --platforms 列表中的平台: ${unusedOverrides.join(', ')}`
+        const err = `--override 指定了不在目标平台列表 (${platforms.join(', ')}) 中的平台: ${unusedOverrides.join(', ')}（请通过 -p 指定目标平台）`
         if (isJson) {
           console.log(JSON.stringify({ success: false, error: err }, null, 2))
         } else {
@@ -1028,6 +1030,21 @@ program
     const bridge = await createBridge({ json: isJson })
     if (!bridge) {
       process.exit(1)
+    }
+
+    // 若使用了 --override 或 --raw，先校验已连接的浏览器扩展是否支持，避免旧版扩展静默丢弃覆盖
+    if (hasOverrides || isRaw) {
+      const pingResp = await bridge.request<{ pong?: boolean; version?: string; capabilities?: string[] }>('ping').catch(() => null)
+      const compat = checkExtensionSupportsOverrides(pingResp)
+      if (!compat.supported) {
+        bridge.stop()
+        if (isJson) {
+          console.log(JSON.stringify({ success: false, error: compat.error, errorDetail: compat.errorDetail }, null, 2))
+        } else {
+          console.error(chalk.red(compat.error))
+        }
+        process.exit(1)
+      }
     }
 
     // 处理主文件本地图片：上传到第一个有效目标平台作为图床

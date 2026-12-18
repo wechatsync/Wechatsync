@@ -434,7 +434,8 @@ export async function syncToPlatform(
       Object.prototype.hasOwnProperty.call(platformOverrides, platformId)
     ) ? platformOverrides[platformId] : undefined
     if (override) {
-      const hasPreprocessedOverride = Boolean(override.raw === false && platformContents?.[platformId])
+      const isRawOverride = override.raw === true || (override.raw !== false && (override.html !== undefined || override.content !== undefined))
+      const hasPreprocessedOverride = Boolean(!isRawOverride && platformContents?.[platformId])
       const hasOverrideBody = !hasPreprocessedOverride && Boolean(
         override.html !== undefined || override.content !== undefined || override.markdown !== undefined
       )

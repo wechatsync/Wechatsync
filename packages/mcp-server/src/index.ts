@@ -19,6 +19,7 @@ import fs from 'fs'
 import path from 'path'
 import { ExtensionBridge } from './ws-bridge.js'
 import {
+  checkExtensionSupportsOverrides,
   resolveArticleLocalImages,
   splitPlatformsByPreflight,
   enrichSyncResult,
@@ -306,6 +307,26 @@ function createServer(): Server {
 
           let remoteResults: SyncResult[] = []
           if (validPlatforms.length > 0) {
+            // 若使用了 platformOverrides 或 raw，先通过 ping 协商校验扩展支持，避免旧版扩展静默丢弃覆盖内容
+            if (resolvedOverrides || syncArgs.raw) {
+              const pingResp = await bridge.request<{ pong?: boolean; version?: string; capabilities?: string[] }>('ping').catch(() => null)
+              const compat = checkExtensionSupportsOverrides(pingResp)
+              if (!compat.supported) {
+                return {
+                  content: [
+                    {
+                      type: 'text',
+                      text: JSON.stringify({
+                        error: compat.error,
+                        errorDetail: compat.errorDetail,
+                      }, null, 2),
+                    },
+                  ],
+                  isError: true,
+                }
+              }
+            }
+
             const syncResp = await bridge.request<{ results: SyncResult[]; syncId: string } | SyncResult[]>(
               'syncArticle',
               {

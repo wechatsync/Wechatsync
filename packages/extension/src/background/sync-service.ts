@@ -225,6 +225,14 @@ function hasOverrideBody(override: PlatformArticleOverride | undefined): boolean
   return Boolean(override && (override.html !== undefined || override.content !== undefined || override.markdown !== undefined))
 }
 
+function shouldSkipPreprocessForOverride(override: PlatformArticleOverride | undefined): boolean {
+  if (!override) return false
+  if (override.raw === true) return true
+  if (override.raw === false) return false
+  // 仅当覆盖包含 HTML/content 时默认跳过格式归一；纯 Markdown 覆盖默认走平台预处理（如微信列表规范化）
+  return override.html !== undefined || override.content !== undefined
+}
+
 export async function performSync(
   article: {
     title: string
@@ -301,12 +309,10 @@ export async function performSync(
       if (id === sourcePlatform) continue
       const override = getOwnOverride(overrides, id)
       if (override) {
-        if (override.raw === true) continue
+        if (shouldSkipPreprocessForOverride(override)) continue
         if (hasOverrideBody(override)) {
-          if (override.raw === false) {
-            const ovHtml = override.html ?? override.content ?? (override.markdown ? markdownToHtml(override.markdown) : '')
-            if (ovHtml) customOverridePreprocess.push({ id, rawHtml: ovHtml })
-          }
+          const ovHtml = override.html ?? override.content ?? (override.markdown ? markdownToHtml(override.markdown) : '')
+          if (ovHtml) customOverridePreprocess.push({ id, rawHtml: ovHtml })
           continue
         }
       }
@@ -393,7 +399,7 @@ export async function performSync(
     }
     const needsCmsPreprocess = !article.raw && cmsPlatformIds.some((id: string) => {
       const override = getOwnOverride(article.platformOverrides, id)
-      return !(override && (override.raw === true || (override.raw !== false && hasOverrideBody(override))))
+      return !shouldSkipPreprocessForOverride(override)
     })
     const rawHtml = normalizedArticle.html || normalizedArticle.content || ''
     if (needsCmsPreprocess && rawHtml) {
@@ -459,7 +465,7 @@ export async function performSync(
       let targetCmsArticle = cmsArticle
       if (cmsOverride) {
         let overrideHtml = cmsOverride.html ?? cmsOverride.content ?? (cmsOverride.markdown ? markdownToHtml(cmsOverride.markdown) : undefined)
-        if (overrideHtml && cmsOverride.raw === false) {
+        if (overrideHtml && !shouldSkipPreprocessForOverride(cmsOverride)) {
           const cmsPre = await sendPreprocessMessage(overrideHtml, ['_cms'], {
             _cms: {
               ...DEFAULT_PREPROCESS_CONFIG,

@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { splitPlatformsByPreflight } from '../dist/exports.js'
+import { splitPlatformsByPreflight, checkExtensionSupportsOverrides } from '../dist/exports.js'
 
 test('splitPlatformsByPreflight validates per-platform override title instead of top-level title', () => {
   const longTitle = '这是一个超过二十个字的长标题用于测试小红书规则校验是否生效'
@@ -46,4 +46,16 @@ test('splitPlatformsByPreflight ignores Object.prototype keys like constructor',
 
   assert.deepEqual(validPlatforms, ['constructor', 'weixin'])
   assert.equal(rejectedResults.length, 0)
+})
+
+test('checkExtensionSupportsOverrides rejects older extension and accepts capability or >= 2.0.12', () => {
+  const oldExt = checkExtensionSupportsOverrides({ version: '2.0.11' })
+  assert.equal(oldExt.supported, false)
+  assert.equal(oldExt.errorDetail?.code, 'EXTENSION_OUTDATED')
+
+  const capExt = checkExtensionSupportsOverrides({ version: '2.0.11', capabilities: ['platformOverrides', 'raw'] })
+  assert.equal(capExt.supported, true)
+
+  const newExt = checkExtensionSupportsOverrides({ version: '2.0.12' })
+  assert.equal(newExt.supported, true)
 })
