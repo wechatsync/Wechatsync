@@ -19,10 +19,12 @@ import fs from 'fs'
 import path from 'path'
 import { ExtensionBridge } from './ws-bridge.js'
 import {
+  checkExtensionSupportsOverrides,
   resolveArticleLocalImages,
   splitPlatformsByPreflight,
   enrichSyncResult,
   recordSyncAndGetMilestoneTip,
+  type PlatformArticleOverride,
 } from './rules.js'
 import type { PlatformInfo, SyncResult } from './types.js'
 
@@ -86,7 +88,7 @@ function createServer(): Server {
         {
           name: 'sync_article',
           description:
-            '同步文章到指定平台草稿箱。支持 Markdown 或 HTML 格式（优先 markdown），本地图片可直接传文件路径（如 ./cover.png 或 /abs/path/img.png，服务端自动读取转换，无需转 base64）。平台规则：xiaohongshu（小红书长文）标题必须 <= 20 字、正文 <= 10000 字；weixin（公众号）标题 <= 64 字且外链自动去链；同步多平台且风格差异大时建议按平台改写标题后分别调用。若返回 errorDetail.recoverable=true，请按 agent_hint 自动修正对应平台后重试。',
+            '同步文章到指定平台草稿箱。支持 Markdown 或 HTML 格式（优先 markdown），本地图片可直接传文件路径（如 ./cover.png 或 /abs/path/img.png，服务端自动读取转换，无需转 base64）。支持通过 platformOverrides 为不同平台传入独立的 title/html/markdown/cover（html 覆盖默认跳过插件格式归一保留排版；纯 markdown 覆盖默认走平台预处理；可显式传 raw 改变），也支持顶层 raw=true 跳过格式归一。平台规则：xiaohongshu（小红书长文）标题必须 <= 20 字、正文 <= 10000 字；weixin（公众号）标题 <= 64 字且外链自动去链。若返回 errorDetail.recoverable=true，请按 agent_hint 自动修正对应平台后重试。',
           inputSchema: {
             type: 'object',
             properties: {
@@ -97,26 +99,50 @@ function createServer(): Server {
               },
               title: {
                 type: 'string',
-                description: '文章标题（纯文本，不含 # 号；注意 xiaohongshu 需 <= 20 字）',
+                description: '默认文章标题（纯文本，不含 # 号；若所有平台均在 platformOverrides 中提供 title 可省略）',
               },
               markdown: {
                 type: 'string',
-                description: '文章正文（Markdown 格式，不含首行 # 标题；本地图片可直接写文件路径）',
+                description: '默认文章正文（Markdown 格式，不含首行 # 标题；本地图片可直接写文件路径）',
               },
               content: {
                 type: 'string',
-                description: '文章正文（HTML 格式，可选；提供了 markdown 时可省略）',
+                description: '默认文章正文（HTML 格式，可选；提供了 markdown 时可省略）',
+              },
+              html: {
+                type: 'string',
+                description: 'content 的别名（默认文章 HTML 正文，可选）',
               },
               cover: {
                 type: 'string',
-                description: '封面图 URL、本地文件路径或 data URI（可选）',
+                description: '默认封面图 URL、本地文件路径或 data URI（可选）',
+              },
+              raw: {
+                type: 'boolean',
+                description: '为 true 时跳过插件的 DOM 格式预处理/归一，直接将已排版好的内容传给适配器（默认 false）',
+              },
+              platformOverrides: {
+                type: 'object',
+                description: '按平台 ID 覆盖文章内容（如 { "weixin": { "html": "<section>...</section>" }, "xiaohongshu": { "title": "短标题", "markdown": "..." } }）。html 覆盖默认跳过格式归一；纯 markdown 覆盖默认走平台预处理；可显式传 raw 改变，未填字段自动回退顶层文章。',
+                additionalProperties: {
+                  type: 'object',
+                  properties: {
+                    title: { type: 'string', description: '该平台专属标题' },
+                    html: { type: 'string', description: '该平台专属已排版 HTML' },
+                    content: { type: 'string', description: 'html 的别名' },
+                    markdown: { type: 'string', description: '该平台专属 Markdown' },
+                    cover: { type: 'string', description: '该平台专属封面（URL / 本地路径 / data URI）' },
+                    summary: { type: 'string', description: '该平台专属摘要' },
+                    raw: { type: 'boolean', description: '是否跳过插件格式归一（含 html/content 默认 true，纯 markdown 默认 false，可显式指定改变）' },
+                  },
+                },
               },
               baseDir: {
                 type: 'string',
                 description: '解析正文相对路径图片时的基准目录（可选，如文章所在目录绝对路径）',
               },
             },
-            required: ['platforms', 'title', 'markdown'],
+            required: ['platforms'],
           },
         },
         {
@@ -197,34 +223,70 @@ function createServer(): Server {
         case 'sync_article': {
           const syncArgs = args as {
             platforms: string[]
-            title: string
+            title?: string
             markdown?: string
             content?: string
+            html?: string
             cover?: string
+            raw?: boolean
+            platformOverrides?: Record<string, PlatformArticleOverride>
             baseDir?: string
           }
 
-          // 自动读取本地图片文件并转换为 data URI
+          const topHtml = syncArgs.html ?? syncArgs.content
+
+          // 自动读取本地图片文件并转换为 data URI（顶层 + 各平台独立覆盖）
           const resolvedMedia = resolveArticleLocalImages(
             {
               markdown: syncArgs.markdown,
-              content: syncArgs.content,
+              content: topHtml,
               cover: syncArgs.cover,
             },
             syncArgs.baseDir
           )
 
-          if (resolvedMedia.missingPaths.length > 0) {
+          const allMissingPaths = [...resolvedMedia.missingPaths]
+          let resolvedOverrides: Record<string, PlatformArticleOverride> | undefined
+          if (syncArgs.platformOverrides && typeof syncArgs.platformOverrides === 'object') {
+            const safeOverrides: Record<string, PlatformArticleOverride> = Object.create(null)
+            const reservedKeys = new Set(['__proto__', 'constructor', 'prototype'])
+            for (const [pid, ov] of Object.entries(syncArgs.platformOverrides)) {
+              if (reservedKeys.has(pid) || !ov || typeof ov !== 'object') continue
+              const ovHtml = ov.html ?? ov.content
+              const ovMedia = resolveArticleLocalImages(
+                {
+                  markdown: ov.markdown,
+                  content: ovHtml,
+                  cover: ov.cover,
+                },
+                syncArgs.baseDir
+              )
+              for (const mp of ovMedia.missingPaths) {
+                if (!allMissingPaths.includes(mp)) allMissingPaths.push(mp)
+              }
+              safeOverrides[pid] = {
+                ...ov,
+                ...(ov.markdown !== undefined ? { markdown: ovMedia.markdown } : {}),
+                ...(ovHtml !== undefined ? { html: ovMedia.content, content: ovMedia.content } : {}),
+                ...(ov.cover !== undefined ? { cover: ovMedia.cover } : {}),
+              }
+            }
+            if (Object.keys(safeOverrides).length > 0) {
+              resolvedOverrides = safeOverrides
+            }
+          }
+
+          if (allMissingPaths.length > 0) {
             return {
               content: [
                 {
                   type: 'text',
                   text: JSON.stringify({
-                    error: `本地图片文件不存在: ${resolvedMedia.missingPaths.join(', ')}`,
+                    error: `本地图片文件不存在: ${allMissingPaths.join(', ')}`,
                     errorDetail: {
                       code: 'LOCAL_IMAGE_NOT_FOUND',
                       recoverable: true,
-                      meta: { missing_paths: resolvedMedia.missingPaths },
+                      meta: { missing_paths: allMissingPaths },
                       agent_hint:
                         'Verify the local image file paths (pass `baseDir` or absolute paths) and retry `sync_article`.',
                     },
@@ -235,15 +297,36 @@ function createServer(): Server {
             }
           }
 
-          // 前置硬规则拦截（如小红书标题超过 20 字直接返回可自愈结构化错误，不阻塞同批次其他合法平台）
+          // 前置硬规则拦截（按合并后的各平台实际标题校验，不阻塞同批次其他合法平台）
           const { validPlatforms, rejectedResults } = splitPlatformsByPreflight(syncArgs.platforms, {
             title: syncArgs.title,
             markdown: resolvedMedia.markdown,
             content: resolvedMedia.content,
+            platformOverrides: resolvedOverrides,
           })
 
           let remoteResults: SyncResult[] = []
           if (validPlatforms.length > 0) {
+            // 若使用了 platformOverrides 或 raw，先通过 ping 协商校验扩展支持，避免旧版扩展静默丢弃覆盖内容
+            if (resolvedOverrides || syncArgs.raw) {
+              const pingResp = await bridge.request<{ pong?: boolean; version?: string; capabilities?: string[] }>('ping').catch(() => null)
+              const compat = checkExtensionSupportsOverrides(pingResp)
+              if (!compat.supported) {
+                return {
+                  content: [
+                    {
+                      type: 'text',
+                      text: JSON.stringify({
+                        error: compat.error,
+                        errorDetail: compat.errorDetail,
+                      }, null, 2),
+                    },
+                  ],
+                  isError: true,
+                }
+              }
+            }
+
             const syncResp = await bridge.request<{ results: SyncResult[]; syncId: string } | SyncResult[]>(
               'syncArticle',
               {
@@ -254,6 +337,8 @@ function createServer(): Server {
                   content: resolvedMedia.content,
                   markdown: resolvedMedia.markdown,
                   cover: resolvedMedia.cover,
+                  raw: syncArgs.raw,
+                  ...(resolvedOverrides ? { platformOverrides: resolvedOverrides } : {}),
                 },
               }
             )

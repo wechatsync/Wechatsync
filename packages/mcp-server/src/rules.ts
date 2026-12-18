@@ -15,6 +15,7 @@ export interface AgentErrorInfo {
     | 'LOCAL_IMAGE_NOT_FOUND'
     | 'AUTH_EXPIRED'
     | 'EXTENSION_OFFLINE'
+    | 'EXTENSION_OUTDATED'
     | 'RATE_LIMITED'
     | 'SYNC_FAILED'
   message: string
@@ -152,21 +153,93 @@ export function resolveArticleLocalImages(
   }
 }
 
+export interface PlatformArticleOverride {
+  title?: string
+  html?: string
+  content?: string
+  markdown?: string
+  cover?: string
+  summary?: string
+  raw?: boolean
+}
+
+const RESERVED_OVERRIDE_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+
+/**
+ * 校验已连接的扩展是否支持 platformOverrides / raw（仅通过 ping 返回的 capabilities 协商）
+ * ping 失败（null/undefined）视为临时断连/唤醒超时，返回可重试的 EXTENSION_OFFLINE。
+ */
+export function checkExtensionSupportsOverrides(pingResult: {
+  version?: string
+  capabilities?: string[]
+} | null | undefined): {
+  supported: boolean
+  error?: string
+  errorDetail?: AgentErrorInfo
+} {
+  if (!pingResult) {
+    const msg = '浏览器插件连接暂未响应（ping 超时或正在唤醒），请稍后重试'
+    return {
+      supported: false,
+      error: msg,
+      errorDetail: {
+        code: 'EXTENSION_OFFLINE',
+        message: msg,
+        recoverable: true,
+        agent_hint: 'The Chrome/Edge extension did not respond to ping (may be waking up). Wait a moment and retry.',
+      },
+    }
+  }
+  const caps = Array.isArray(pingResult.capabilities) ? pingResult.capabilities : []
+  if (caps.includes('platformOverrides')) {
+    return { supported: true }
+  }
+  const version = pingResult.version
+  const msg = `当前浏览器插件版本 (${version || '未知'}) 不支持 platformOverrides / raw，请升级插件后重试`
+  return {
+    supported: false,
+    error: msg,
+    errorDetail: {
+      code: 'EXTENSION_OUTDATED',
+      message: msg,
+      recoverable: false,
+      meta: {
+        current_version: version || 'unknown',
+      },
+      agent_hint: 'Tell the user to update the WechatSync Chrome/Edge extension to a version supporting platformOverrides / raw.',
+    },
+  }
+}
+
+function getSafeOverride(
+  overrides: Record<string, PlatformArticleOverride> | undefined,
+  platform: string
+): PlatformArticleOverride | undefined {
+  if (!overrides || RESERVED_OVERRIDE_KEYS.has(platform)) return undefined
+  return Object.prototype.hasOwnProperty.call(overrides, platform) ? overrides[platform] : undefined
+}
+
 /**
  * 同步前本地硬规则快速拦截（返回可直接运行的合法平台与提前拦截的结构化失败结果）
  */
 export function splitPlatformsByPreflight(
   platforms: string[],
-  article: { title: string; markdown?: string; content?: string }
+  article: {
+    title?: string
+    markdown?: string
+    content?: string
+    platformOverrides?: Record<string, PlatformArticleOverride>
+  }
 ): {
   validPlatforms: string[]
   rejectedResults: EnrichedSyncResult[]
 } {
   const validPlatforms: string[] = []
   const rejectedResults: EnrichedSyncResult[] = []
-  const titleChars = [...(article.title || '').trim()].length
 
   for (const platform of platforms) {
+    const effectiveTitle = getSafeOverride(article.platformOverrides, platform)?.title ?? article.title ?? ''
+    const titleChars = [...effectiveTitle.trim()].length
     const maxTitle = PLATFORM_TITLE_LIMITS[platform]
     if (maxTitle && titleChars > maxTitle) {
       const msg = `${platform} 标题不能超过 ${maxTitle} 个字符，当前 ${titleChars} 个字符`

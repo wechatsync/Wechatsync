@@ -10,6 +10,7 @@
 import Defuddle from 'defuddle'
 import { createLogger } from '../logger'
 import { detectCodeLang } from '../code-language'
+import { isMermaidSvg } from '../mermaid-rasterizer'
 
 const logger = createLogger('Reader')
 
@@ -175,6 +176,14 @@ function backupAndReplaceCodeBlocks(): ElementBackup[] {
   ].join(', ')
 
   document.querySelectorAll('pre').forEach((pre) => {
+    // 仅跳过包含 Mermaid 图形或已光栅化 Mermaid 图的 <pre>，避免影响含复制按钮 SVG 的普通代码块
+    if (
+      pre.querySelector('[data-mermaid-rasterized], img[alt="Mermaid diagram"]') ||
+      Array.from(pre.querySelectorAll('svg')).some(isMermaidSvg)
+    ) {
+      return
+    }
+
     // 临时隐藏行号元素
     const gutterEls = pre.querySelectorAll(GUTTER_SELECTORS)
     gutterEls.forEach(el => (el as HTMLElement).style.display = 'none')

@@ -47,6 +47,40 @@ function isDateValid(banner: RemoteBanner): boolean {
   return true
 }
 
+const ALLOWED_EXACT_HOSTS = new Set([
+  'wechatsync.com',
+  'chromewebstore.google.com',
+  'microsoftedge.microsoft.com',
+])
+
+export function isAllowedBannerUrl(rawUrl: string | undefined | null): boolean {
+  if (!rawUrl || typeof rawUrl !== 'string') return false
+  try {
+    const parsed = new URL(rawUrl.trim())
+    if (parsed.protocol !== 'https:') return false
+    if (parsed.username || parsed.password) return false
+    const host = parsed.hostname.toLowerCase()
+    if (ALLOWED_EXACT_HOSTS.has(host) || host.endsWith('.wechatsync.com')) {
+      return true
+    }
+    const pathname = parsed.pathname.toLowerCase()
+    if (host === 'github.com' && (pathname === '/wechatsync' || pathname.startsWith('/wechatsync/'))) {
+      return true
+    }
+    return false
+  } catch {
+    return false
+  }
+}
+
+function sanitizeBanner(banner: RemoteBanner): RemoteBanner {
+  if (banner.action && !isAllowedBannerUrl(banner.action.url)) {
+    const { action: _dropped, ...rest } = banner
+    return rest
+  }
+  return banner
+}
+
 // ── Fetch & cache ──
 
 export async function fetchRemoteConfig(): Promise<void> {
@@ -65,6 +99,7 @@ export async function fetchRemoteConfig(): Promise<void> {
     const validBanners = (config.banners || [])
       .filter(b => isDateValid(b))
       .filter(b => !b.targetVersion || matchVersion(b.targetVersion, version))
+      .map(sanitizeBanner)
       .sort((a, b) => (b.priority || 0) - (a.priority || 0))
 
     await chrome.storage.local.set({
@@ -98,8 +133,9 @@ export async function getActiveBanner(): Promise<RemoteBanner | null> {
     const dismissed = (r[STORAGE_KEY_DISMISSED] as string[] | undefined) || []
     const dismissedSet = new Set(dismissed)
 
-    // Re-check dates (config may have been cached hours ago)
-    return banners.find(b => !dismissedSet.has(b.id) && isDateValid(b)) || null
+    // Re-check dates & action URL allowlist (config may have been cached hours ago)
+    const active = banners.find(b => !dismissedSet.has(b.id) && isDateValid(b))
+    return active ? sanitizeBanner(active) : null
   } catch {
     return null
   }

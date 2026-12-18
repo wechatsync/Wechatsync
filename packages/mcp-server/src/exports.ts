@@ -15,11 +15,13 @@ export {
 } from './config.js'
 export {
   PLATFORM_TITLE_LIMITS,
+  checkExtensionSupportsOverrides,
   resolveArticleLocalImages,
   splitPlatformsByPreflight,
   enrichSyncResult,
   recordSyncAndGetMilestoneTip,
   type AgentErrorInfo,
   type EnrichedSyncResult,
+  type PlatformArticleOverride,
 } from './rules.js'
 export type { PlatformInfo, SyncResult, RequestMessage, ResponseMessage } from './types.js'

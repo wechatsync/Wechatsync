@@ -12,6 +12,14 @@
 import { htmlToMarkdownNative, markdownToHtml, SOURCE_LINK_REMOVE_DOMAINS, SOURCE_LINK_REDIRECT_RULES, type PreprocessConfig } from '@wechatsync/core'
 import { createLogger } from './logger'
 import { detectCodeLang } from './code-language'
+import { isMermaidSvg } from './mermaid-rasterizer'
+
+function hasMermaidContent(pre: Element): boolean {
+  return Boolean(
+    pre.querySelector('[data-mermaid-rasterized], img[alt="Mermaid diagram"]') ||
+    Array.from(pre.querySelectorAll('svg')).some(isMermaidSvg)
+  )
+}
 
 const logger = createLogger('ContentProcessor')
 
@@ -503,6 +511,11 @@ function processCodeBlocks(container: HTMLElement): void {
     try {
       // 跳过已经被 backupAndSimplifyCodeBlocks 处理过的代码块
       if (pre.hasAttribute('data-code-simplified')) {
+        return
+      }
+
+      // 仅跳过包含 Mermaid 图形的 <pre>，避免影响含复制按钮 SVG 的普通代码块
+      if (hasMermaidContent(pre)) {
         return
       }
 
@@ -1411,6 +1424,11 @@ export function backupAndSimplifyCodeBlocks(root: Element = document.body): Elem
 
   root.querySelectorAll('pre').forEach((pre) => {
     try {
+      // 仅跳过包含 Mermaid 图形的 <pre>
+      if (hasMermaidContent(pre)) {
+        return
+      }
+
       // 保存原始 HTML
       const originalHTML = pre.innerHTML
 

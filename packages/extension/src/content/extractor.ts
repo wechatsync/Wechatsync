@@ -18,6 +18,7 @@ import { createLogger } from '../lib/logger'
 import { preprocessContentDOM, preprocessForPlatform, backupAndSimplifyCodeBlocks, restoreCodeBlocks, type PreprocessResult } from '../lib/content-processor'
 import { createSyncFab } from '../lib/fab'
 import { isSafeHttpUrl } from '../lib/sanitize'
+import { backupAndRasterizeMermaidSvgs, restoreMermaidSvgs } from '../lib/mermaid-rasterizer'
 
 const logger = createLogger('Extractor')
 const EXTENSION_ORIGIN = new URL(chrome.runtime.getURL('')).origin
@@ -51,15 +52,21 @@ async function extractArticle(): Promise<ExtractedArticle | null> {
     if (result) return result
   }
 
-  // 按域名匹配的站点特定提取
-  const siteConfig = findSiteConfig(window.location.hostname)
-  if (siteConfig) {
-    const result = extractWithSiteConfig(siteConfig)
-    if (result) return result
-  }
+  // 提取前先将页面内联 Mermaid <svg> 就地光栅化为 PNG，避免 Readability/Defuddle 和微信丢失 SVG
+  const mermaidBackups = await backupAndRasterizeMermaidSvgs(document.body)
+  try {
+    // 按域名匹配的站点特定提取
+    const siteConfig = findSiteConfig(window.location.hostname)
+    if (siteConfig) {
+      const result = extractWithSiteConfig(siteConfig)
+      if (result) return result
+    }
 
-  // 通用提取 (使用 Safari Reader / Readability)
-  return extractGenericArticle()
+    // 通用提取 (使用 Safari Reader / Readability)
+    return extractGenericArticle()
+  } finally {
+    restoreMermaidSvgs(mermaidBackups)
+  }
 }
 
 /**

@@ -201,6 +201,38 @@ async function updateHistoryItem(
   }
 }
 
+export interface PlatformArticleOverride {
+  title?: string
+  html?: string
+  content?: string
+  markdown?: string
+  cover?: string
+  summary?: string
+  raw?: boolean
+}
+
+const RESERVED_OVERRIDE_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+
+function getOwnOverride(
+  overrides: Record<string, PlatformArticleOverride> | undefined,
+  platformId: string
+): PlatformArticleOverride | undefined {
+  if (!overrides || RESERVED_OVERRIDE_KEYS.has(platformId)) return undefined
+  return Object.prototype.hasOwnProperty.call(overrides, platformId) ? overrides[platformId] : undefined
+}
+
+function hasOverrideBody(override: PlatformArticleOverride | undefined): boolean {
+  return Boolean(override && (override.html !== undefined || override.content !== undefined || override.markdown !== undefined))
+}
+
+function shouldSkipPreprocessForOverride(override: PlatformArticleOverride | undefined): boolean {
+  if (!override) return false
+  if (override.raw === true) return true
+  if (override.raw === false) return false
+  // 仅当覆盖包含 HTML/content 时默认跳过格式归一；纯 Markdown 覆盖默认走平台预处理（如微信列表规范化）
+  return override.html !== undefined || override.content !== undefined
+}
+
 export async function performSync(
   article: {
     title: string
@@ -208,8 +240,11 @@ export async function performSync(
     html?: string
     markdown?: string
     cover?: string
+    summary?: string
+    raw?: boolean
     source?: { platform?: string }
     platformContents?: Record<string, { html: string; markdown: string }>
+    platformOverrides?: Record<string, PlatformArticleOverride>
   },
   platforms: string[],
   options: SyncOptions = {},
@@ -265,32 +300,70 @@ export async function performSync(
   const { deepCleanEnabled = false } = await chrome.storage.local.get('deepCleanEnabled')
   let processedArticle: any = normalizedArticle
 
-  if (!article.platformContents) {
-    const platformsToPreprocess = dslPlatformIds.filter((id: string) => id !== sourcePlatform)
-    if (platformsToPreprocess.length > 0) {
-      const configs = getPlatformPreprocessConfigs(platformsToPreprocess)
+  if (!article.platformContents && !article.raw) {
+    const overrides = article.platformOverrides
+    const basePlatformsToPreprocess: string[] = []
+    const customOverridePreprocess: Array<{ id: string; rawHtml: string }> = []
+
+    for (const id of dslPlatformIds) {
+      if (id === sourcePlatform) continue
+      const override = getOwnOverride(overrides, id)
+      if (override) {
+        if (shouldSkipPreprocessForOverride(override)) continue
+        if (hasOverrideBody(override)) {
+          const ovHtml = override.html ?? override.content ?? (override.markdown ? markdownToHtml(override.markdown) : '')
+          if (ovHtml) customOverridePreprocess.push({ id, rawHtml: ovHtml })
+          continue
+        }
+      }
+      basePlatformsToPreprocess.push(id)
+    }
+
+    const mergedPlatformContents: Record<string, { html: string; markdown: string }> = {}
+
+    const buildConfigs = (ids: string[]) => {
+      const configs = getPlatformPreprocessConfigs(ids)
       // 用户设置覆盖 normalizeViaMarkdown，微信来源始终跳过
       for (const key of Object.keys(configs)) {
         configs[key] = {
           ...configs[key],
           normalizeViaMarkdown: sourcePlatform === 'weixin' ? false : deepCleanEnabled,
+          ...(source === 'mcp' ? { keepStyles: true } : {}),
         }
       }
-      if (source === 'mcp') {
-        for (const key of Object.keys(configs)) {
-          configs[key] = { ...configs[key], keepStyles: true }
-        }
-      }
+      return configs
+    }
+
+    if (basePlatformsToPreprocess.length > 0) {
       const rawHtml = normalizedArticle.html || normalizedArticle.content || ''
       if (rawHtml) {
-        const preprocessResult = await sendPreprocessMessage(rawHtml, platformsToPreprocess, configs)
+        const preprocessResult = await sendPreprocessMessage(
+          rawHtml,
+          basePlatformsToPreprocess,
+          buildConfigs(basePlatformsToPreprocess)
+        )
         if (preprocessResult) {
-          processedArticle = { ...normalizedArticle, platformContents: preprocessResult }
+          Object.assign(mergedPlatformContents, preprocessResult)
           logger.debug('Preprocessed for platforms:', Object.keys(preprocessResult))
         } else {
           logger.warn('DOM preprocessing unavailable — please ensure at least one web page is open in Chrome')
         }
       }
+    }
+
+    for (const item of customOverridePreprocess) {
+      const preprocessResult = await sendPreprocessMessage(
+        item.rawHtml,
+        [item.id],
+        buildConfigs([item.id])
+      )
+      if (preprocessResult?.[item.id]) {
+        mergedPlatformContents[item.id] = preprocessResult[item.id]
+      }
+    }
+
+    if (Object.keys(mergedPlatformContents).length > 0) {
+      processedArticle = { ...normalizedArticle, platformContents: mergedPlatformContents }
     }
   }
 
@@ -318,14 +391,18 @@ export async function performSync(
     }, source)
   }
 
-  // CMS 内容也需要源平台链接清理，走 content script 预处理
+  // CMS 内容也需要源平台链接清理，走 content script 预处理（raw 或平台独立覆盖时跳过）
   let cmsArticle = normalizedArticle
   if (cmsPlatformIds.length > 0) {
     if (dslPlatformIds.length === 0) {
       trackSyncStart(source, cmsPlatformIds).catch(() => {})
     }
+    const needsCmsPreprocess = !article.raw && cmsPlatformIds.some((id: string) => {
+      const override = getOwnOverride(article.platformOverrides, id)
+      return !shouldSkipPreprocessForOverride(override)
+    })
     const rawHtml = normalizedArticle.html || normalizedArticle.content || ''
-    if (rawHtml) {
+    if (needsCmsPreprocess && rawHtml) {
       // CMS 只需要源平台链接清理，关闭破坏性选项（旧版 CMS 内容是原样直传的）
       const cmsConfigs: Record<string, unknown> = {
         _cms: {
@@ -384,17 +461,42 @@ export async function performSync(
       onDetailProgress?.({ platform: accountId, platformName: account.name, stage: 'saving' })
 
       const credentials = { url: account.url, username: account.username, password }
+      const cmsOverride = getOwnOverride(article.platformOverrides, accountId)
+      let targetCmsArticle = cmsArticle
+      if (cmsOverride) {
+        let overrideHtml = cmsOverride.html ?? cmsOverride.content ?? (cmsOverride.markdown ? markdownToHtml(cmsOverride.markdown) : undefined)
+        if (overrideHtml && !shouldSkipPreprocessForOverride(cmsOverride)) {
+          const cmsPre = await sendPreprocessMessage(overrideHtml, ['_cms'], {
+            _cms: {
+              ...DEFAULT_PREPROCESS_CONFIG,
+              removeIframes: false,
+              removeSpecialTags: false,
+              removeSvgImages: false,
+              keepStyles: true,
+            },
+          })
+          if (cmsPre?._cms) overrideHtml = cmsPre._cms.html
+        }
+        targetCmsArticle = {
+          ...cmsArticle,
+          ...(cmsOverride.title !== undefined ? { title: cmsOverride.title } : {}),
+          ...(cmsOverride.cover !== undefined ? { cover: cmsOverride.cover } : {}),
+          ...(cmsOverride.summary !== undefined ? { summary: cmsOverride.summary } : {}),
+          ...(overrideHtml !== undefined ? { html: overrideHtml, content: overrideHtml } : {}),
+          ...(cmsOverride.markdown !== undefined ? { markdown: cmsOverride.markdown } : {}),
+        }
+      }
       let result
 
       switch (account.type) {
         case 'wordpress':
-          result = await wordpressAdapter.publish(credentials, cmsArticle, { draftOnly: true })
+          result = await wordpressAdapter.publish(credentials, targetCmsArticle, { draftOnly: true })
           break
         case 'typecho':
-          result = await metaweblogAdapter.publishToTypecho(credentials, cmsArticle, { draftOnly: true })
+          result = await metaweblogAdapter.publishToTypecho(credentials, targetCmsArticle, { draftOnly: true })
           break
         case 'metaweblog':
-          result = await metaweblogAdapter.publish(credentials, cmsArticle, { draftOnly: true })
+          result = await metaweblogAdapter.publish(credentials, targetCmsArticle, { draftOnly: true })
           break
         default:
           result = { success: false, error: '不支持的 CMS 类型' }

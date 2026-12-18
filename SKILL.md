@@ -42,15 +42,14 @@ npx -y @wechatsync/cli auth --json
   ```bash
   npx -y @wechatsync/cli sync ./article.md -p zhihu,juejin --json
   ```
-- **跨风格平台请分别指定适配标题或独立改写文件**（如同时发公众号 + 小红书）：
+- **跨风格平台支持单次调用按平台独立覆盖**（HTML 覆盖默认跳过插件格式归一保留排版；纯 Markdown 覆盖默认走平台预处理；可显式传 `raw` / `--raw` 改变）：
   ```bash
-  # 1) 公众号：完整深度标题与排版
-  npx -y @wechatsync/cli sync ./article.md -p weixin -t "深度标题（64字以内）" --json
-
-  # 2) 小红书：精简 20 字内标题（必要时单独生成精简版 xhs.md）
-  npx -y @wechatsync/cli sync ./article.md -p xiaohongshu -t "20字内小红书短标题" --json
+  # CLI：主文件兜底 + 按平台传入独立排版文件（--override 可重复，也可省略主文件）
+  npx -y @wechatsync/cli sync ./article.md -p weixin,xiaohongshu,zhihu \
+    --override weixin=./wx-styled.html \
+    --override xiaohongshu=./xhs.md --json
   ```
-- 若当前上下文已挂载 `@wechatsync/mcp-server` 的 `sync_article` 工具，也可直接调用 `sync_article`（正文与 `cover` 支持直接传本地图片路径，无需手动转 base64）。
+- 若当前上下文已挂载 `@wechatsync/mcp-server` 的 `sync_article` 工具，也可直接调用 `sync_article`，并通过 `platformOverrides` 为不同平台传入独立的 `title` / `html` / `markdown` / `cover`（以及顶层 `raw: true` 跳过格式归一；正文与 `cover` 支持直接传本地图片路径，无需手动转 base64）。
 
 ### 3. 错误处理与自动自愈（最多重试 2 次）
 解析返回的 `results[].errorDetail`：
