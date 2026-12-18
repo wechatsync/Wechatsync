@@ -721,7 +721,7 @@ program
   .option('-p, --platforms <platforms>', '目标平台，逗号分隔（默认 zhihu,juejin；纯 --override 模式默认使用覆盖平台）')
   .option('-t, --title <title>', '文章标题（默认从文件提取）')
   .option('--cover <url>', '封面图 URL 或本地路径')
-  .option('--override <platform=file>', '为指定平台传入独立 Markdown/HTML 文件（可重复指定，默认跳过格式归一）', collectRepeatableOption, [])
+  .option('--override <platform=file>', '为指定平台传入独立 Markdown/HTML 文件（可重复指定；HTML 默认跳过格式归一，Markdown 默认走平台预处理，可配 --raw 跳过）', collectRepeatableOption, [])
   .option('--raw', '跳过插件 DOM 格式预处理/归一，直接原样传给适配器')
   .option('--dry-run', '仅显示将要执行的操作，不实际同步')
   .option('--json', '输出结构化 JSON 结果（供 AI Agent 调用）')

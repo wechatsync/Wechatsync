@@ -42,7 +42,7 @@ npx -y @wechatsync/cli auth --json
   ```bash
   npx -y @wechatsync/cli sync ./article.md -p zhihu,juejin --json
   ```
-- **跨风格平台支持单次调用按平台独立覆盖**（命中覆盖默认跳过插件格式归一，原样直传）：
+- **跨风格平台支持单次调用按平台独立覆盖**（HTML 覆盖默认跳过插件格式归一保留排版；纯 Markdown 覆盖默认走平台预处理；可显式传 `raw` / `--raw` 改变）：
   ```bash
   # CLI：主文件兜底 + 按平台传入独立排版文件（--override 可重复，也可省略主文件）
   npx -y @wechatsync/cli sync ./article.md -p weixin,xiaohongshu,zhihu \

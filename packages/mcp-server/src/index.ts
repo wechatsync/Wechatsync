@@ -88,7 +88,7 @@ function createServer(): Server {
         {
           name: 'sync_article',
           description:
-            '同步文章到指定平台草稿箱。支持 Markdown 或 HTML 格式（优先 markdown），本地图片可直接传文件路径（如 ./cover.png 或 /abs/path/img.png，服务端自动读取转换，无需转 base64）。支持通过 platformOverrides 为不同平台传入独立的 title/html/markdown/cover（命中覆盖默认 raw=true 跳过插件格式归一，直接原样直传给对应平台适配器），也支持顶层 raw=true 跳过格式归一。平台规则：xiaohongshu（小红书长文）标题必须 <= 20 字、正文 <= 10000 字；weixin（公众号）标题 <= 64 字且外链自动去链。若返回 errorDetail.recoverable=true，请按 agent_hint 自动修正对应平台后重试。',
+            '同步文章到指定平台草稿箱。支持 Markdown 或 HTML 格式（优先 markdown），本地图片可直接传文件路径（如 ./cover.png 或 /abs/path/img.png，服务端自动读取转换，无需转 base64）。支持通过 platformOverrides 为不同平台传入独立的 title/html/markdown/cover（html 覆盖默认跳过插件格式归一保留排版；纯 markdown 覆盖默认走平台预处理；可显式传 raw 改变），也支持顶层 raw=true 跳过格式归一。平台规则：xiaohongshu（小红书长文）标题必须 <= 20 字、正文 <= 10000 字；weixin（公众号）标题 <= 64 字且外链自动去链。若返回 errorDetail.recoverable=true，请按 agent_hint 自动修正对应平台后重试。',
           inputSchema: {
             type: 'object',
             properties: {
@@ -123,7 +123,7 @@ function createServer(): Server {
               },
               platformOverrides: {
                 type: 'object',
-                description: '按平台 ID 覆盖文章内容（如 { "weixin": { "html": "<section>...</section>" }, "xiaohongshu": { "title": "短标题", "markdown": "..." } }）。命中覆盖默认 raw=true 跳过插件格式归一，未填字段自动回退顶层文章。',
+                description: '按平台 ID 覆盖文章内容（如 { "weixin": { "html": "<section>...</section>" }, "xiaohongshu": { "title": "短标题", "markdown": "..." } }）。html 覆盖默认跳过格式归一；纯 markdown 覆盖默认走平台预处理；可显式传 raw 改变，未填字段自动回退顶层文章。',
                 additionalProperties: {
                   type: 'object',
                   properties: {
@@ -133,7 +133,7 @@ function createServer(): Server {
                     markdown: { type: 'string', description: '该平台专属 Markdown' },
                     cover: { type: 'string', description: '该平台专属封面（URL / 本地路径 / data URI）' },
                     summary: { type: 'string', description: '该平台专属摘要' },
-                    raw: { type: 'boolean', description: '是否跳过插件格式归一（覆盖条目默认 true）' },
+                    raw: { type: 'boolean', description: '是否跳过插件格式归一（含 html/content 默认 true，纯 markdown 默认 false，可显式指定改变）' },
                   },
                 },
               },
