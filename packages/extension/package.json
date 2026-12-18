@@ -18,13 +18,13 @@
   "dependencies": {
     "@wechatsync/core": "workspace:*",
     "clsx": "^2.0.0",
-    "defuddle": "^0.14.0",
+    "defuddle": "^0.19.13",
     "js-md5": "^0.8.3",
     "juice": "^11.0.3",
     "lucide-react": "^0.303.0",
     "react": "^18.2.0",
     "react-dom": "^18.2.0",
-    "react-router-dom": "^7.11.0",
+    "react-router-dom": "^7.18.8",
     "tailwind-merge": "^2.2.0",
     "zustand": "^4.4.7"
   },

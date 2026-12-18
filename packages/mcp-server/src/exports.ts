@@ -21,5 +21,6 @@ export {
   recordSyncAndGetMilestoneTip,
   type AgentErrorInfo,
   type EnrichedSyncResult,
+  type PlatformArticleOverride,
 } from './rules.js'
 export type { PlatformInfo, SyncResult, RequestMessage, ResponseMessage } from './types.js'

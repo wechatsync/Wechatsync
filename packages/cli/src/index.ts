@@ -18,10 +18,12 @@ import juice from 'juice'
 import {
   ExtensionBridge,
   resolveToken,
+  resolveArticleLocalImages,
   splitPlatformsByPreflight,
   enrichSyncResult,
   recordSyncAndGetMilestoneTip,
   type EnrichedSyncResult,
+  type PlatformArticleOverride,
 } from '@wechatsync/mcp-server/bridge'
 import type { PlatformInfo, SyncResult } from '@wechatsync/mcp-server/bridge'
 import { handleSetupCommand, handlePairCommand, handleDoctorCommand } from './setup'
@@ -708,47 +710,190 @@ async function createBridge(opts?: { json?: boolean }): Promise<ExtensionBridge 
 
 // ============ sync 命令 ============
 
+function collectRepeatableOption(value: string, previous: string[]): string[] {
+  return [...previous, value]
+}
+
 program
-  .command('sync <file>')
-  .description('同步 Markdown/HTML 文件到平台（HTML 文件可保留自定义排版样式）')
-  .option('-p, --platforms <platforms>', '目标平台，逗号分隔', 'zhihu,juejin')
+  .command('sync [file]')
+  .description('同步 Markdown/HTML 文件到平台（支持 --override 按平台传入独立文件，HTML 文件可保留自定义排版样式）')
+  .option('-p, --platforms <platforms>', '目标平台，逗号分隔（默认 zhihu,juejin；纯 --override 模式默认使用覆盖平台）')
   .option('-t, --title <title>', '文章标题（默认从文件提取）')
   .option('--cover <url>', '封面图 URL 或本地路径')
+  .option('--override <platform=file>', '为指定平台传入独立 Markdown/HTML 文件（可重复指定，默认跳过格式归一）', collectRepeatableOption, [])
+  .option('--raw', '跳过插件 DOM 格式预处理/归一，直接原样传给适配器')
   .option('--dry-run', '仅显示将要执行的操作，不实际同步')
   .option('--json', '输出结构化 JSON 结果（供 AI Agent 调用）')
-  .action(async (file: string, options) => {
+  .action(async (file: string | undefined, options) => {
     const isJson = Boolean(options.json)
-    // 检查文件是否存在
-    const filePath = path.resolve(file)
-    if (!fs.existsSync(filePath)) {
+    const isRaw = Boolean(options.raw)
+    const rawOverrides: string[] = Array.isArray(options.override) ? options.override : []
+
+    if (!file && rawOverrides.length === 0) {
       if (isJson) {
-        console.log(JSON.stringify({ success: false, error: `文件不存在: ${filePath}` }, null, 2))
+        console.log(JSON.stringify({ success: false, error: '请提供文章文件路径，或使用 --override <platform=file> 指定平台内容' }, null, 2))
       } else {
-        console.error(chalk.red(`文件不存在: ${filePath}`))
+        console.error(chalk.red('请提供文章文件路径，或使用 --override <platform=file> 指定平台内容'))
       }
       process.exit(1)
     }
 
-    // 解析文件
-    const parsed = parseFileContent(filePath)
+    // 解析 --override platform=file
+    const reservedOverrideKeys = new Set(['__proto__', 'constructor', 'prototype'])
+    const platformOverrides: Record<string, PlatformArticleOverride> = Object.create(null)
+    const overrideMeta: Record<string, { file: string; format: 'markdown' | 'html'; length: number }> = {}
+    for (const entry of rawOverrides) {
+      const eqIdx = entry.indexOf('=')
+      if (eqIdx <= 0 || eqIdx === entry.length - 1) {
+        const err = `无效的 --override 参数: ${entry}（正确格式: platform=filePath）`
+        if (isJson) {
+          console.log(JSON.stringify({ success: false, error: err }, null, 2))
+        } else {
+          console.error(chalk.red(err))
+        }
+        process.exit(1)
+      }
+      const pid = entry.slice(0, eqIdx).trim().toLowerCase()
+      if (reservedOverrideKeys.has(pid)) {
+        const err = `无效的平台 ID: ${pid}`
+        if (isJson) {
+          console.log(JSON.stringify({ success: false, error: err }, null, 2))
+        } else {
+          console.error(chalk.red(err))
+        }
+        process.exit(1)
+      }
+      const ovPath = path.resolve(entry.slice(eqIdx + 1).trim())
+      if (!fs.existsSync(ovPath)) {
+        const err = `平台 ${pid} 的覆盖文件不存在: ${ovPath}`
+        if (isJson) {
+          console.log(JSON.stringify({ success: false, error: err }, null, 2))
+        } else {
+          console.error(chalk.red(err))
+        }
+        process.exit(1)
+      }
+      const ovParsed = parseFileContent(ovPath)
+      const ovDir = path.dirname(ovPath)
+      const ovMd = ovParsed.format === 'markdown' ? ovParsed.content : undefined
+      const ovHtml = ovParsed.format === 'html' ? ovParsed.content : undefined
+      const ovMedia = resolveArticleLocalImages(
+        {
+          markdown: ovMd,
+          content: ovHtml,
+          cover: ovParsed.cover,
+        },
+        ovDir
+      )
+      if (ovMedia.missingPaths.length > 0) {
+        const err = `平台 ${pid} 覆盖文件引用的本地图片不存在: ${ovMedia.missingPaths.join(', ')}`
+        if (isJson) {
+          console.log(
+            JSON.stringify(
+              {
+                success: false,
+                error: err,
+                errorDetail: {
+                  code: 'LOCAL_IMAGE_NOT_FOUND',
+                  recoverable: true,
+                  meta: { platform: pid, missing_paths: ovMedia.missingPaths },
+                  agent_hint: `Verify local image paths inside '${ovPath}' and retry.`,
+                },
+              },
+              null,
+              2
+            )
+          )
+        } else {
+          console.error(chalk.red(err))
+        }
+        process.exit(1)
+      }
+      platformOverrides[pid] = {
+        ...(ovParsed.title ? { title: ovParsed.title } : {}),
+        ...(ovMedia.markdown !== undefined ? { markdown: ovMedia.markdown } : {}),
+        ...(ovMedia.content !== undefined ? { html: ovMedia.content, content: ovMedia.content } : {}),
+        ...(ovMedia.cover ? { cover: ovMedia.cover } : {}),
+        ...(ovParsed.summary ? { summary: ovParsed.summary } : {}),
+        raw: true,
+      }
+      overrideMeta[pid] = {
+        file: path.basename(ovPath),
+        format: ovParsed.format,
+        length: ovParsed.content.length,
+      }
+    }
 
-    // 确定标题
-    const title = options.title || parsed.title
-    if (!title) {
+    const hasOverrides = Object.keys(platformOverrides).length > 0
+    const platforms = options.platforms
+      ? options.platforms.split(',').map((p: string) => p.trim().toLowerCase()).filter(Boolean)
+      : (!file && hasOverrides ? Object.keys(platformOverrides) : ['zhihu', 'juejin'])
+
+    if (hasOverrides && options.platforms) {
+      const platformSet = new Set(platforms)
+      const unusedOverrides = Object.keys(platformOverrides).filter((pid) => !platformSet.has(pid))
+      if (unusedOverrides.length > 0) {
+        const err = `--override 指定了不在 --platforms 列表中的平台: ${unusedOverrides.join(', ')}`
+        if (isJson) {
+          console.log(JSON.stringify({ success: false, error: err }, null, 2))
+        } else {
+          console.error(chalk.red(err))
+        }
+        process.exit(1)
+      }
+    }
+
+    // 检查主文件（若省略，则要求所有目标平台均有 --override）
+    let filePath: string | undefined
+    let parsed: ReturnType<typeof parseFileContent> | undefined
+    if (file) {
+      filePath = path.resolve(file)
+      if (!fs.existsSync(filePath)) {
+        if (isJson) {
+          console.log(JSON.stringify({ success: false, error: `文件不存在: ${filePath}` }, null, 2))
+        } else {
+          console.error(chalk.red(`文件不存在: ${filePath}`))
+        }
+        process.exit(1)
+      }
+      parsed = parseFileContent(filePath)
+    } else {
+      const uncovered = platforms.filter((p: string) => !Object.prototype.hasOwnProperty.call(platformOverrides, p))
+      if (uncovered.length > 0) {
+        const err = `未提供主文件，以下平台缺少 --override 内容: ${uncovered.join(', ')}`
+        if (isJson) {
+          console.log(JSON.stringify({ success: false, error: err }, null, 2))
+        } else {
+          console.error(chalk.red(err))
+        }
+        process.exit(1)
+      }
+    }
+
+    // 确定标题（避免把某一个平台的 override 标题悄悄泄露给缺标题的其他平台）
+    const baseTitle = options.title || parsed?.title || ''
+    const allOverridesHaveTitle = hasOverrides && platforms.every((p: string) => Boolean(platformOverrides[p]?.title))
+    if (!baseTitle && !allOverridesHaveTitle) {
+      const missingTitlePlatforms = platforms.filter((p: string) => !platformOverrides[p]?.title)
+      const err = hasOverrides && !file
+        ? `以下平台覆盖文件缺少标题，请补充标题或使用 --title 指定默认标题: ${missingTitlePlatforms.join(', ')}`
+        : '无法从文件提取标题，请使用 --title 指定'
       if (isJson) {
-        console.log(JSON.stringify({ success: false, error: '无法从文件提取标题，请使用 --title 指定' }, null, 2))
+        console.log(JSON.stringify({ success: false, error: err }, null, 2))
       } else {
-        console.error(chalk.red('无法从文件提取标题，请使用 --title 指定'))
+        console.error(chalk.red(err))
         console.log(chalk.gray('提示: Markdown 文件需要包含 # 标题 或 YAML front matter'))
       }
       process.exit(1)
     }
+    const title = baseTitle || platforms.map((p: string) => platformOverrides[p]?.title).find(Boolean) || ''
 
     // 处理封面图（优先使用命令行参数，回退到 HTML meta）
-    let cover = options.cover || parsed.cover
+    let cover = options.cover || parsed?.cover
     if (cover && !cover.startsWith('http') && !cover.startsWith('data:')) {
       // 本地文件，转为 base64
-      const coverPath = path.resolve(path.dirname(filePath), cover)
+      const baseDir = filePath ? path.dirname(filePath) : process.cwd()
+      const coverPath = path.resolve(baseDir, cover)
       const resolvedCover = fs.existsSync(coverPath) ? coverPath : path.resolve(cover)
       if (fs.existsSync(resolvedCover)) {
         const coverBuffer = fs.readFileSync(resolvedCover)
@@ -786,27 +931,36 @@ program
       }
     }
 
-    const platforms = options.platforms.split(',').map((p: string) => p.trim().toLowerCase()).filter(Boolean)
+    // 准备主文件内容
+    const markdown = parsed?.format === 'markdown' ? parsed.content : undefined
+    const html = parsed
+      ? (parsed.format === 'html' ? parsed.content : markdownToHtml(parsed.content))
+      : undefined
 
-    // 准备内容
-    const markdown = parsed.format === 'markdown' ? parsed.content : undefined
-    const html = parsed.format === 'html' ? parsed.content : markdownToHtml(parsed.content)
-
-    // 前置硬规则拦截（如小红书标题 > 20 字直接返回可自愈结构化错误，不发起无效同步）
+    // 前置硬规则拦截（按合并后的各平台实际标题校验，不发起无效同步）
     const { validPlatforms, rejectedResults } = splitPlatformsByPreflight(platforms, {
       title,
       markdown,
       content: html,
+      ...(hasOverrides ? { platformOverrides } : {}),
     })
 
     if (!isJson) {
       console.log()
       console.log(chalk.bold('同步信息:'))
-      console.log(`  文件: ${chalk.cyan(path.basename(filePath))}`)
+      if (filePath && parsed) {
+        console.log(`  文件: ${chalk.cyan(path.basename(filePath))}`)
+        console.log(`  格式: ${chalk.cyan(parsed.format)}${parsed.format === 'html' ? chalk.green(' (保留原始排版)') : ''}`)
+        console.log(`  内容: ${chalk.gray(parsed.content.length + ' 字符')}`)
+      }
       console.log(`  标题: ${chalk.cyan(title)}`)
-      console.log(`  格式: ${chalk.cyan(parsed.format)}${parsed.format === 'html' ? chalk.green(' (保留原始排版)') : ''}`)
       console.log(`  平台: ${chalk.cyan(platforms.join(', '))}`)
-      console.log(`  内容: ${chalk.gray(parsed.content.length + ' 字符')}`)
+      if (isRaw) {
+        console.log(`  模式: ${chalk.green('raw (跳过插件格式归一)')}`)
+      }
+      if (hasOverrides) {
+        console.log(`  覆盖: ${chalk.cyan(Object.entries(overrideMeta).map(([p, m]) => `${p}=${m.file}(${m.format})`).join(', '))}`)
+      }
       if (cover) {
         console.log(`  封面: ${chalk.cyan(cover.startsWith('data:') ? '(本地图片)' : cover)}`)
       }
@@ -820,11 +974,13 @@ program
             {
               dryRun: true,
               title,
-              format: parsed.format,
+              format: parsed?.format,
+              raw: isRaw,
               platforms,
               validPlatforms,
               rejectedResults,
-              contentLength: parsed.content.length,
+              contentLength: parsed?.content.length ?? 0,
+              ...(hasOverrides ? { overrides: overrideMeta } : {}),
             },
             null,
             2
@@ -832,9 +988,11 @@ program
         )
       } else {
         console.log(chalk.yellow('(dry-run 模式，不实际同步)'))
-        console.log()
-        console.log(chalk.bold('内容预览:'))
-        console.log(chalk.gray(parsed.content.slice(0, 300) + (parsed.content.length > 300 ? '...' : '')))
+        if (parsed) {
+          console.log()
+          console.log(chalk.bold('内容预览:'))
+          console.log(chalk.gray(parsed.content.slice(0, 300) + (parsed.content.length > 300 ? '...' : '')))
+        }
       }
       process.exit(0)
     }
@@ -872,62 +1030,64 @@ program
       process.exit(1)
     }
 
-    // 处理本地图片：上传到第一个有效目标平台作为图床
-    const fileDir = path.dirname(filePath)
-    const localImages = findLocalImages(parsed.content, fileDir)
-
+    // 处理主文件本地图片：上传到第一个有效目标平台作为图床
     let processedMarkdown = markdown
     let processedHtml = html
 
-    if (localImages.length > 0) {
-      const missingLocal = localImages.filter((img) => !fs.existsSync(img.absolutePath))
-      if (missingLocal.length > 0 && isJson) {
-        bridge.stop()
-        console.log(
-          JSON.stringify(
-            {
-              success: false,
-              error: `本地图片文件不存在: ${missingLocal.map((m) => m.localPath).join(', ')}`,
-              errorDetail: {
-                code: 'LOCAL_IMAGE_NOT_FOUND',
-                recoverable: true,
-                meta: { missing_paths: missingLocal.map((m) => m.localPath) },
-                agent_hint: 'Verify the image paths referenced in the article and retry.',
+    if (filePath && parsed) {
+      const fileDir = path.dirname(filePath)
+      const localImages = findLocalImages(parsed.content, fileDir)
+
+      if (localImages.length > 0) {
+        const missingLocal = localImages.filter((img) => !fs.existsSync(img.absolutePath))
+        if (missingLocal.length > 0 && isJson) {
+          bridge.stop()
+          console.log(
+            JSON.stringify(
+              {
+                success: false,
+                error: `本地图片文件不存在: ${missingLocal.map((m) => m.localPath).join(', ')}`,
+                errorDetail: {
+                  code: 'LOCAL_IMAGE_NOT_FOUND',
+                  recoverable: true,
+                  meta: { missing_paths: missingLocal.map((m) => m.localPath) },
+                  agent_hint: 'Verify the image paths referenced in the article and retry.',
+                },
               },
-            },
-            null,
-            2
+              null,
+              2
+            )
           )
-        )
-        process.exit(1)
-      }
-
-      const imageHost = validPlatforms[0]
-      if (!isJson) {
-        console.log(chalk.bold(`发现 ${localImages.length} 张本地图片，上传到 ${imageHost}...`))
-        console.log()
-      }
-
-      const imageResult = await processLocalImages(parsed.content, fileDir, bridge, imageHost)
-
-      if (imageResult.uploadedCount > 0) {
-        if (parsed.format === 'markdown') {
-          processedMarkdown = imageResult.content
-          processedHtml = markdownToHtml(imageResult.content)
-        } else {
-          processedHtml = imageResult.content
+          process.exit(1)
         }
-      }
 
-      if (!isJson) {
-        console.log()
-        console.log(
-          `图片上传完成: ${chalk.green(imageResult.uploadedCount + ' 成功')}, ${chalk.red(imageResult.failedCount + ' 失败')}`
-        )
-        if (validPlatforms.length > 1) {
-          console.log(chalk.gray(`(其他平台将从 ${imageHost} 图床转存)`))
+        const imageHost = validPlatforms[0]
+        if (!isJson) {
+          console.log(chalk.bold(`发现 ${localImages.length} 张本地图片，上传到 ${imageHost}...`))
+          console.log()
         }
-        console.log()
+
+        const imageResult = await processLocalImages(parsed.content, fileDir, bridge, imageHost)
+
+        if (imageResult.uploadedCount > 0) {
+          if (parsed.format === 'markdown') {
+            processedMarkdown = imageResult.content
+            processedHtml = markdownToHtml(imageResult.content)
+          } else {
+            processedHtml = imageResult.content
+          }
+        }
+
+        if (!isJson) {
+          console.log()
+          console.log(
+            `图片上传完成: ${chalk.green(imageResult.uploadedCount + ' 成功')}, ${chalk.red(imageResult.failedCount + ' 失败')}`
+          )
+          if (validPlatforms.length > 1) {
+            console.log(chalk.gray(`(其他平台将从 ${imageHost} 图床转存)`))
+          }
+          console.log()
+        }
       }
     }
 
@@ -942,6 +1102,8 @@ program
           markdown: processedMarkdown,
           content: processedHtml,
           cover,
+          ...(isRaw ? { raw: true } : {}),
+          ...(hasOverrides ? { platformOverrides } : {}),
         },
       })
 

@@ -152,21 +152,47 @@ export function resolveArticleLocalImages(
   }
 }
 
+export interface PlatformArticleOverride {
+  title?: string
+  html?: string
+  content?: string
+  markdown?: string
+  cover?: string
+  summary?: string
+  raw?: boolean
+}
+
+const RESERVED_OVERRIDE_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+
+function getSafeOverride(
+  overrides: Record<string, PlatformArticleOverride> | undefined,
+  platform: string
+): PlatformArticleOverride | undefined {
+  if (!overrides || RESERVED_OVERRIDE_KEYS.has(platform)) return undefined
+  return Object.prototype.hasOwnProperty.call(overrides, platform) ? overrides[platform] : undefined
+}
+
 /**
  * 同步前本地硬规则快速拦截（返回可直接运行的合法平台与提前拦截的结构化失败结果）
  */
 export function splitPlatformsByPreflight(
   platforms: string[],
-  article: { title: string; markdown?: string; content?: string }
+  article: {
+    title?: string
+    markdown?: string
+    content?: string
+    platformOverrides?: Record<string, PlatformArticleOverride>
+  }
 ): {
   validPlatforms: string[]
   rejectedResults: EnrichedSyncResult[]
 } {
   const validPlatforms: string[] = []
   const rejectedResults: EnrichedSyncResult[] = []
-  const titleChars = [...(article.title || '').trim()].length
 
   for (const platform of platforms) {
+    const effectiveTitle = getSafeOverride(article.platformOverrides, platform)?.title ?? article.title ?? ''
+    const titleChars = [...effectiveTitle.trim()].length
     const maxTitle = PLATFORM_TITLE_LIMITS[platform]
     if (maxTitle && titleChars > maxTitle) {
       const msg = `${platform} 标题不能超过 ${maxTitle} 个字符，当前 ${titleChars} 个字符`

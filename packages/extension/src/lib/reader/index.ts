@@ -175,6 +175,9 @@ function backupAndReplaceCodeBlocks(): ElementBackup[] {
   ].join(', ')
 
   document.querySelectorAll('pre').forEach((pre) => {
+    // 跳过包含图形/图片的 <pre>（如已光栅化的 Mermaid 图），避免 innerText 抹掉图形
+    if (pre.querySelector('svg, img')) return
+
     // 临时隐藏行号元素
     const gutterEls = pre.querySelectorAll(GUTTER_SELECTORS)
     gutterEls.forEach(el => (el as HTMLElement).style.display = 'none')

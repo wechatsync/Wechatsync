@@ -6,7 +6,7 @@ import {
   checkPlatformAuth,
   getAdapter,
 } from '../adapters'
-import { markdownToHtml } from '@wechatsync/core'
+import { htmlToMarkdown, markdownToHtml } from '@wechatsync/core'
 import { createLogger } from '../lib/logger'
 import { performSync } from '../background/sync-service'
 
@@ -365,23 +365,57 @@ class McpClient {
       case 'syncArticle': {
         const platforms = params?.platforms as string[]
         const articleData = params?.article as {
-          title: string
+          title?: string
           content?: string
+          html?: string
           markdown?: string
           cover?: string
+          summary?: string
+          raw?: boolean
+          platformOverrides?: Record<string, {
+            title?: string
+            html?: string
+            content?: string
+            markdown?: string
+            cover?: string
+            summary?: string
+            raw?: boolean
+          }>
         }
 
         if (!platforms?.length) throw new Error('Missing platforms parameter')
-        if (!articleData?.title) throw new Error('Missing article title')
-        if (!articleData?.markdown && !articleData?.content) {
+
+        const overrides = articleData?.platformOverrides
+        const getOverride = (p: string) => (
+          overrides &&
+          p !== '__proto__' &&
+          p !== 'constructor' &&
+          p !== 'prototype' &&
+          Object.prototype.hasOwnProperty.call(overrides, p)
+        ) ? overrides[p] : undefined
+
+        const allPlatformsHaveTitle = Boolean(
+          overrides && platforms.every(p => Boolean(getOverride(p)?.title))
+        )
+        const allPlatformsHaveBody = Boolean(
+          overrides && platforms.every(p => {
+            const ov = getOverride(p)
+            return Boolean(ov?.markdown || ov?.html || ov?.content)
+          })
+        )
+
+        if (!articleData?.title && !allPlatformsHaveTitle) {
+          throw new Error('Missing article title')
+        }
+        if (!articleData?.markdown && !articleData?.content && !articleData?.html && !allPlatformsHaveBody) {
           throw new Error('Missing article content (markdown or content required)')
         }
 
-        // 优先使用 markdown，转换为 HTML
-        let htmlContent = articleData.content || ''
-        const markdown = articleData.markdown || ''
+        // 优先使用 markdown 转换为 HTML；raw 模式下若已提供明确 HTML 则原样保留，并为 Markdown 优先平台兜底生成 markdown
+        let htmlContent = articleData.html || articleData.content || ''
+        let markdown = articleData.markdown || ''
 
-        if (markdown) {
+        if (markdown && !(articleData.raw && htmlContent)) {
           try {
             htmlContent = markdownToHtml(markdown)
           } catch (e) {
@@ -389,14 +423,23 @@ class McpClient {
             // 如果转换失败，使用简单的换行处理
             htmlContent = markdown.replace(/\n/g, '<br>')
           }
+        } else if (!markdown && htmlContent && articleData.raw) {
+          markdown = htmlToMarkdown(htmlContent)
         }
 
+        const fallbackTitle = articleData.title
+          || platforms.map(p => getOverride(p)?.title).find(Boolean)
+          || ''
+
         const article = {
-          title: articleData.title,
+          title: fallbackTitle,
           content: htmlContent,
           html: htmlContent,
-          markdown: markdown,
+          markdown,
           cover: articleData.cover,
+          summary: articleData.summary,
+          raw: articleData.raw,
+          platformOverrides: overrides,
         }
 
         // 使用 sync-service 进行同步（支持 DSL 平台 + CMS 账户、历史记录、状态保存）

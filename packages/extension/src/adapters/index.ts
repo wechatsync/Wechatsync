@@ -3,6 +3,8 @@
  */
 import {
   adapterRegistry,
+  htmlToMarkdown,
+  markdownToHtml,
   type PlatformAdapter,
   type PlatformMeta,
   type Article,
@@ -411,6 +413,42 @@ export async function syncToPlatform(
         ...article,
         html: content.html,
         markdown: content.markdown,
+      }
+    }
+
+    // 应用调用方传入的平台级独立覆盖（优先级高于默认内容；默认跳过格式归一）
+    const platformOverrides = (article as any).platformOverrides as Record<string, {
+      title?: string
+      html?: string
+      content?: string
+      markdown?: string
+      cover?: string
+      summary?: string
+      raw?: boolean
+    }> | undefined
+    const override = (
+      platformOverrides &&
+      platformId !== '__proto__' &&
+      platformId !== 'constructor' &&
+      platformId !== 'prototype' &&
+      Object.prototype.hasOwnProperty.call(platformOverrides, platformId)
+    ) ? platformOverrides[platformId] : undefined
+    if (override) {
+      const hasPreprocessedOverride = Boolean(override.raw === false && platformContents?.[platformId])
+      const hasOverrideBody = !hasPreprocessedOverride && Boolean(
+        override.html !== undefined || override.content !== undefined || override.markdown !== undefined
+      )
+      const nextHtml = override.html ?? override.content ?? (override.markdown !== undefined ? markdownToHtml(override.markdown) : platformArticle.html)
+      // HTML-only 覆盖同步到 Markdown 优先的适配器（掘金/CSDN/小红书等）时，用 htmlToMarkdown 兜底避免空正文
+      const nextMarkdown = override.markdown !== undefined
+        ? override.markdown
+        : (hasOverrideBody ? (nextHtml ? htmlToMarkdown(nextHtml) : '') : platformArticle.markdown)
+      platformArticle = {
+        ...platformArticle,
+        ...(override.title !== undefined ? { title: override.title } : {}),
+        ...(override.cover !== undefined ? { cover: override.cover } : {}),
+        ...(override.summary !== undefined ? { summary: override.summary } : {}),
+        ...(hasOverrideBody ? { html: nextHtml, markdown: nextMarkdown } : {}),
       }
     }
 

@@ -506,6 +506,11 @@ function processCodeBlocks(container: HTMLElement): void {
         return
       }
 
+      // 跳过包含图形/图片的 <pre>（如 Mermaid 图），避免 innerText 抹掉图形
+      if (pre.querySelector('svg, img')) {
+        return
+      }
+
       // 2. 再用结构检测移除未知的行号元素（通用方案）
       removeLineNumberSiblings(pre)
 
@@ -1411,6 +1416,11 @@ export function backupAndSimplifyCodeBlocks(root: Element = document.body): Elem
 
   root.querySelectorAll('pre').forEach((pre) => {
     try {
+      // 跳过包含图形/图片的 <pre>（如 Mermaid 图）
+      if (pre.querySelector('svg, img')) {
+        return
+      }
+
       // 保存原始 HTML
       const originalHTML = pre.innerHTML
 

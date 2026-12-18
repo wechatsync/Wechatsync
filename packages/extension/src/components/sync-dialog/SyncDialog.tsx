@@ -1,3 +1,5 @@
+import { ExternalLink } from 'lucide-react'
+import { isSafeHttpUrl } from '@/lib/sanitize'
 import { cn } from '@/lib/utils'
 import { ArticleCard } from './ArticleCard'
 import { PlatformList } from './PlatformList'
@@ -34,11 +36,28 @@ export function SyncDialog({
   const selectedSet = new Set(selectedPlatforms)
   const authenticatedPlatforms = platforms.filter(p => p.isAuthenticated)
   const failedCount = results.filter(r => !r.success).length
+  const draftUrls = Array.from(
+    new Set(
+      results
+        .filter((r): r is typeof r & { postUrl: string } => Boolean(r.success && isSafeHttpUrl(r.postUrl)))
+        .map(r => r.postUrl.trim())
+    )
+  )
 
   const isIdle = status === 'idle' || status === 'loading'
   const isSyncing = status === 'syncing'
   const isCompleted = status === 'completed'
   const isFinished = isCompleted || status === 'failed' || status === 'cancelled'
+
+  const handleOpenAllDrafts = () => {
+    for (const url of draftUrls) {
+      if (typeof chrome !== 'undefined' && chrome.tabs?.create) {
+        Promise.resolve(chrome.tabs.create({ url, active: false })).catch(() => {})
+      } else {
+        window.open(url, '_blank', 'noopener,noreferrer')
+      }
+    }
+  }
 
   const handleSelectAll = () => {
     if (selectedPlatforms.length === authenticatedPlatforms.length) {
@@ -101,26 +120,37 @@ export function SyncDialog({
       <div className="flex-shrink-0 border-t p-4 space-y-3">
         {(isSyncing || isFinished) && <TipBar />}
         {isFinished ? (
-          <div className="flex gap-2">
-            {failedCount > 0 && (
+          <div className="space-y-2">
+            {draftUrls.length >= 2 && (
               <button
-                onClick={onRetryFailed}
-                className="flex-1 py-2.5 text-sm bg-primary/10 text-primary rounded-lg hover:bg-primary/20 transition-colors"
+                onClick={handleOpenAllDrafts}
+                className="w-full py-2.5 text-sm font-medium bg-primary/10 text-primary rounded-lg hover:bg-primary/20 transition-colors flex items-center justify-center gap-1.5"
               >
-                重试失败项 ({failedCount})
+                <ExternalLink className="w-4 h-4" />
+                打开全部草稿 ({draftUrls.length})
               </button>
             )}
-            <button
-              onClick={onReset}
-              className={cn(
-                'py-2.5 rounded-lg font-medium transition-colors',
-                failedCount > 0
-                  ? 'flex-1 bg-muted text-foreground hover:bg-muted/80'
-                  : 'w-full bg-primary text-primary-foreground hover:bg-primary/90'
+            <div className="flex gap-2">
+              {failedCount > 0 && (
+                <button
+                  onClick={onRetryFailed}
+                  className="flex-1 py-2.5 text-sm bg-primary/10 text-primary rounded-lg hover:bg-primary/20 transition-colors"
+                >
+                  重试失败项 ({failedCount})
+                </button>
               )}
-            >
-              完成
-            </button>
+              <button
+                onClick={onReset}
+                className={cn(
+                  'py-2.5 rounded-lg font-medium transition-colors',
+                  failedCount > 0
+                    ? 'flex-1 bg-muted text-foreground hover:bg-muted/80'
+                    : 'w-full bg-primary text-primary-foreground hover:bg-primary/90'
+                )}
+              >
+                完成
+              </button>
+            </div>
           </div>
         ) : isSyncing ? (
           <button
