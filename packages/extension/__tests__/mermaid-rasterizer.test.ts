@@ -78,4 +78,17 @@ describe('mermaid-rasterizer', () => {
     const tspans = Array.from(prepared.querySelectorAll('text tspan'))
     expect(tspans.map((t) => t.textContent)).toEqual(['开始', '流程'])
   })
+
+  it('scales SVG width/height by HiDPI factor while keeping logical viewBox', () => {
+    const { document } = parseHTML(`
+      <svg id="mermaid-2" style="max-width: 300px; background: transparent;"></svg>
+    `)
+    const svg = document.querySelector('svg')!
+    const prepared = prepareSvgForRasterization(svg, 320, 180, 3)
+
+    expect(prepared.getAttribute('viewBox')).toBe('0 0 320 180')
+    expect(prepared.getAttribute('width')).toBe('960')
+    expect(prepared.getAttribute('height')).toBe('540')
+    expect(prepared.getAttribute('style')).toBe('background: transparent')
+  })
 })

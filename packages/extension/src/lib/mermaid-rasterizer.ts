@@ -274,7 +274,8 @@ export function replaceForeignObjectsWithSvgText(
 export function prepareSvgForRasterization(
   svg: Element,
   width: number,
-  height: number
+  height: number,
+  scale = 1
 ): Element {
   const clone = svg.cloneNode(true) as Element
 
@@ -289,13 +290,29 @@ export function prepareSvgForRasterization(
     }
   }
 
-  // Ensure XML namespaces and explicit dimensions
+  // Ensure XML namespaces and explicit scaled dimensions (so Chrome rasterizes the SVG
+  // natively at HiDPI vector resolution instead of upscaling a 1x bitmap)
   clone.setAttribute('xmlns', SVG_NS)
   clone.setAttribute('xmlns:xlink', 'http://www.w3.org/1999/xlink')
-  clone.setAttribute('width', String(width))
-  clone.setAttribute('height', String(height))
   if (!clone.getAttribute('viewBox')) {
     clone.setAttribute('viewBox', `0 0 ${width} ${height}`)
+  }
+  const scaledW = Math.max(1, Math.round(width * scale))
+  const scaledH = Math.max(1, Math.round(height * scale))
+  clone.setAttribute('width', String(scaledW))
+  clone.setAttribute('height', String(scaledH))
+  // Clear inline max-width/width/height styles that could clamp standalone SVG rendering
+  const inlineStyle = clone.getAttribute('style')
+  if (inlineStyle) {
+    const cleanedStyle = inlineStyle
+      .replace(/(?:^|;)\s*(?:max-width|width|height)\s*:[^;]*/gi, '')
+      .replace(/^;+|;+$/g, '')
+      .trim()
+    if (cleanedStyle) {
+      clone.setAttribute('style', cleanedStyle)
+    } else {
+      clone.removeAttribute('style')
+    }
   }
 
   replaceForeignObjectsWithSvgText(clone, svg)
@@ -303,12 +320,20 @@ export function prepareSvgForRasterization(
 }
 
 /**
- * Rasterize a single inline <svg> into a 2x PNG data URI (white background).
+ * Rasterize a single inline <svg> into a crisp 3x HiDPI PNG data URI (white background).
  */
 export async function rasterizeSvgToPngDataUrl(svg: Element): Promise<string | null> {
   try {
     const { width, height } = getSvgDimensions(svg)
-    const prepared = prepareSvgForRasterization(svg, width, height)
+    const targetW = width + PADDING_PX * 2
+    const targetH = height + PADDING_PX * 2
+    const scale = Math.min(
+      3,
+      MAX_CANVAS_DIM / Math.max(1, targetW),
+      MAX_CANVAS_DIM / Math.max(1, targetH)
+    )
+
+    const prepared = prepareSvgForRasterization(svg, width, height, scale)
     const serialized = new XMLSerializer().serializeToString(prepared)
     const svgDataUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(serialized)}`
 
@@ -329,25 +354,20 @@ export async function rasterizeSvgToPngDataUrl(svg: Element): Promise<string | n
       image.src = svgDataUrl
     })
 
-    const targetW = width + PADDING_PX * 2
-    const targetH = height + PADDING_PX * 2
-    const dpr = Math.min(
-      2,
-      MAX_CANVAS_DIM / Math.max(1, targetW),
-      MAX_CANVAS_DIM / Math.max(1, targetH)
-    )
+    const pad = Math.round(PADDING_PX * scale)
+    const drawW = Math.max(1, Math.round(width * scale))
+    const drawH = Math.max(1, Math.round(height * scale))
 
     const canvas = document.createElement('canvas')
-    canvas.width = Math.max(1, Math.round(targetW * dpr))
-    canvas.height = Math.max(1, Math.round(targetH * dpr))
+    canvas.width = drawW + pad * 2
+    canvas.height = drawH + pad * 2
 
     const ctx = canvas.getContext('2d')
     if (!ctx) return null
 
-    ctx.scale(dpr, dpr)
     ctx.fillStyle = '#ffffff'
-    ctx.fillRect(0, 0, targetW, targetH)
-    ctx.drawImage(img, PADDING_PX, PADDING_PX, width, height)
+    ctx.fillRect(0, 0, canvas.width, canvas.height)
+    ctx.drawImage(img, pad, pad, drawW, drawH)
 
     return canvas.toDataURL('image/png')
   } catch (error) {
