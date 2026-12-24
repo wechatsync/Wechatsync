@@ -65,6 +65,11 @@ export async function guardDraftCreation(
       }
       await persist('confirmed', result.postId)
       // No URL, body, account identifiers, token or failure response in ledger.
+      if (platform === 'weixin') {
+        // The upstream editor URL embeds a session token. Return the safe ID only.
+        const { postUrl: _secretBearingUrl, ...safeResult } = result
+        return { ...safeResult, message: 'DRAFT_CREATED: edit via the WeChat draft box using the draft ID' }
+      }
       return result
     } catch {
       return failure(platform, 'DRAFT_GUARD_FAILED: no safe continuation; inspect persisted state before retrying')

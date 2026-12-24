@@ -465,8 +465,8 @@ export async function syncToPlatform(
       PUBLISH_TIMEOUT,
       `发布超时（${PUBLISH_TIMEOUT / 60000}分钟）`
     )
-    // Only Zhihu is enabled in this first slice; other platforms are unchanged.
-    if (platformId === 'zhihu' && (options?.draftOnly ?? true)) {
+    // Only adapters with verified synthetic draft receipts and stable account IDs are covered.
+    if (['zhihu', 'weixin', 'csdn', 'juejin'].includes(platformId) && (options?.draftOnly ?? true)) {
       return await guardDraftCreation(platformId, platformArticle,
         () => withTimeout(adapter.checkAuth(), AUTH_CHECK_TIMEOUT, 'Draft account check timed out'),
         publish)
