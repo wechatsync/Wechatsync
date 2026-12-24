@@ -136,6 +136,10 @@ clawhub install lljxx1/wechatsync
 
 详细文档见 [packages/cli/README.md](packages/cli/README.md)
 
+## 草稿防重复（实验性）
+
+自建扩展可在知乎、微信公众号、CSDN、掘金的共享草稿同步入口保守阻止重复创建。同内容返回已有草稿 ID，变更或结果不明则停止操作；详细行为和限制见 [草稿防重复与人工对账](docs/draft-idempotency.md)。其他平台和旧扩展不具备该保护。
+
 ## Claude Code / Claude Desktop 集成 (Anthropic MCP)
 
 通过 Anthropic MCP 协议，可以在 Claude Code 或 Claude Desktop 中使用 AI 同步公众号文章到多个平台。

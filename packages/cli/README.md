@@ -35,6 +35,8 @@ wechatsync sync article.md -p juejin --cover https://example.com/cover.jpg
 wechatsync sync article.md --dry-run
 ```
 
+在支持 `draftIdempotencyV1` 的扩展中，知乎、微信公众号、CSDN、掘金同一内容重复提交时，JSON 结果可返回已有 `postId` 与 `DRAFT_SKIPPED`。遇到 `DRAFT_OUTCOME_UNKNOWN`、`DRAFT_REVISION_BLOCKED` 等先核对草稿，不盲目重试。详见 [草稿防重复与人工对账](../../docs/draft-idempotency.md)。
+
 ### platforms - 查看平台
 
 ```bash

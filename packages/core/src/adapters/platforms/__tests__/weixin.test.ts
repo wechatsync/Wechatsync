@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { RuntimeInterface } from '../../../runtime/interface'
-import { WeixinAdapter } from '../weixin'
+import { WeixinAdapter } from '../weixin.ts'
 
 describe('WeixinAdapter', () => {
   it.each([{ ret: 200004 }, { base_resp: { ret: 200004 } }])(
@@ -25,6 +25,7 @@ describe('WeixinAdapter', () => {
 
       expect(result).toMatchObject({
         success: false,
+        platformErrorCode: 200004,
         error: '微信拒绝了请求来源（错误码 200004），请在公众号后台手动保存草稿',
       })
     }
