@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { Article, SyncResult } from '@wechatsync/core'
-import { guardDraftCreation } from '../src/lib/draft-idempotency'
+import { guardDraftCreation } from '../src/lib/draft-idempotency.ts'
 
 const article: Article = { title: 'Test', markdown: 'test', html: '<p>test</p>' }
 const auth = (userId = 'synthetic-account') => async () => ({ isAuthenticated: true, userId })
@@ -77,5 +77,19 @@ describe('draft creation idempotency', () => {
     expect(await guardDraftCreation('zhihu', article, auth(), publish, store)).toMatchObject({ success: false })
     expect(await guardDraftCreation('zhihu', article, auth(), publish, store)).toMatchObject({ success: false, error: expect.stringContaining('DRAFT_OUTCOME_UNKNOWN') })
     expect(publish).toHaveBeenCalledTimes(1)
+  })
+  it('preserves only the numeric upstream error code across safe refusal and replay', async () => {
+    const { store, data } = fixture()
+    const publish = vi.fn(async (): Promise<SyncResult> => ({
+      platform: 'weixin', success: false, timestamp: 1,
+      platformErrorCode: 200004, error: 'private detail token=synthetic-secret',
+    }))
+    for (let i = 0; i < 2; i++) {
+      const response = await guardDraftCreation('weixin', article, auth(), publish, store)
+      expect(response).toMatchObject({ success: false, platformErrorCode: 200004, error: expect.stringContaining('DRAFT_OUTCOME_UNKNOWN') })
+      expect(JSON.stringify(response)).not.toContain('synthetic-secret')
+    }
+    expect(publish).toHaveBeenCalledTimes(1)
+    expect(JSON.stringify(data)).not.toContain('synthetic-secret')
   })
 })

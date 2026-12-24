@@ -1,6 +1,6 @@
 import type { Article, AuthResult, SyncResult } from '@wechatsync/core'
 
-type RecordState = { hash: string; state: 'pending' | 'confirmed' | 'unknown'; postId?: string; updatedAt: number }
+type RecordState = { hash: string; state: 'pending' | 'confirmed' | 'unknown'; postId?: string; platformErrorCode?: number; updatedAt: number }
 type Store = { get(key: string): Promise<Record<string, unknown>>; set(items: Record<string, unknown>): Promise<void> }
 const locks = new Map<string, Promise<unknown>>()
 
@@ -10,8 +10,12 @@ async function digest(value: unknown): Promise<string> {
     b => b.toString(16).padStart(2, '0')).join('')
 }
 
-function failure(platform: string, error: string): SyncResult {
-  return { platform, success: false, error, timestamp: Date.now() }
+function safePlatformCode(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isSafeInteger(value) && Math.abs(value) < 1000000 ? value : undefined
+}
+
+function failure(platform: string, error: string, platformErrorCode?: number): SyncResult {
+  return { platform, success: false, error, ...(platformErrorCode !== undefined ? { platformErrorCode } : {}), timestamp: Date.now() }
 }
 
 // First slice: conservative draft creation gate. A pending record is a durable
@@ -40,7 +44,7 @@ export async function guardDraftCreation(
       if (raw !== undefined) {
         const previous = raw as RecordState
         if (previous?.state !== 'confirmed' || typeof previous.postId !== 'string')
-          return failure(platform, 'DRAFT_OUTCOME_UNKNOWN: reconcile remote draft before retrying')
+          return failure(platform, 'DRAFT_OUTCOME_UNKNOWN: reconcile remote draft before retrying', safePlatformCode(previous?.platformErrorCode))
         if (previous.hash !== hash)
           return failure(platform, 'DRAFT_REVISION_BLOCKED: existing draft recorded; update or reconcile it, never create another')
         return {
@@ -49,8 +53,8 @@ export async function guardDraftCreation(
           timestamp: Date.now(),
         }
       }
-      const persist = (state: RecordState['state'], postId?: string) =>
-        store.set({ [key]: { hash, state, ...(postId ? { postId } : {}), updatedAt: Date.now() } })
+      const persist = (state: RecordState['state'], postId?: string, platformErrorCode?: number) =>
+        store.set({ [key]: { hash, state, ...(postId ? { postId } : {}), ...(platformErrorCode !== undefined ? { platformErrorCode } : {}), updatedAt: Date.now() } })
       await persist('pending')
       let result: SyncResult
       try {
@@ -60,8 +64,9 @@ export async function guardDraftCreation(
         return failure(platform, 'DRAFT_OUTCOME_UNKNOWN: remote result uncertain; reconcile before retrying')
       }
       if (!result.success || result.draftOnly !== true || typeof result.postId !== 'string' || !/^\d+$/.test(result.postId)) {
-        await persist('unknown').catch(() => {})
-        return failure(platform, 'DRAFT_OUTCOME_UNKNOWN: no confirmed draft ID; reconcile before retrying')
+        const platformErrorCode = safePlatformCode(result.platformErrorCode)
+        await persist('unknown', undefined, platformErrorCode).catch(() => {})
+        return failure(platform, 'DRAFT_OUTCOME_UNKNOWN: no confirmed draft ID; reconcile before retrying', platformErrorCode)
       }
       await persist('confirmed', result.postId)
       // No URL, body, account identifiers, token or failure response in ledger.

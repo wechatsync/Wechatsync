@@ -280,7 +280,12 @@ export class WeixinAdapter extends CodeAdapter {
 
       if (!res.appMsgId) {
         const errMsg = this.formatError(res)
-        throw new Error(errMsg)
+        const code = res.ret ?? res.base_resp?.ret
+        return this.createResult(false, {
+          error: errMsg,
+          ...(typeof code === 'number' && Number.isSafeInteger(code) && Math.abs(code) < 1000000
+            ? { platformErrorCode: code } : {}),
+        })
       }
 
       const draftUrl = `https://mp.weixin.qq.com/cgi-bin/appmsg?t=media/appmsg_edit&action=edit&type=77&appmsgid=${res.appMsgId}&token=${this.weixinMeta!.token}&lang=zh_CN`
