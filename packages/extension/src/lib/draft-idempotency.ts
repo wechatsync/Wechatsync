@@ -18,6 +18,55 @@ function failure(platform: string, error: string, platformErrorCode?: number): S
   return { platform, success: false, error, ...(platformErrorCode !== undefined ? { platformErrorCode } : {}), timestamp: Date.now() }
 }
 
+
+// Convert identifiers only when their exact decimal representation is known.
+// Do not turn a rounded IEEE-754 number into an apparently valid remote ID.
+function normalizeDraftId(value: unknown): string | undefined {
+  if (typeof value === 'string' && /^[1-9]\d*$/.test(value)) return value
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0) return String(value)
+  return undefined
+}
+
+async function withPlatformLock<T>(platform: string, run: () => Promise<T>): Promise<T> {
+  const next = (locks.get(platform) ?? Promise.resolve()).then(run, run)
+  locks.set(platform, next)
+  try {
+    return await next
+  } finally {
+    if (locks.get(platform) === next) locks.delete(platform)
+  }
+}
+
+// Read or reconcile only the local ledger entry for the currently authenticated
+// account and exact title. This never contacts a remote mutation endpoint.
+// A human must confirm the draft identifier in the platform's draft box.
+export async function manageDraftRecord(
+  platform: string,
+  title: string,
+  authenticate: () => Promise<AuthResult>,
+  reconciliation?: { recordKey: string; expectedHash: string; draftId: string; confirmedByUser: true },
+  store: Store = chrome.storage.local,
+): Promise<Record<string, unknown>> {
+  return withPlatformLock(platform, async () => {
+    if (!['zhihu', 'weixin', 'csdn', 'juejin'].includes(platform) || typeof title !== 'string' || !title.trim() || title.length > 200)
+      return { success: false, error: 'DRAFT_RECORD_INVALID_SCOPE' }
+    const auth = await authenticate()
+    if (!auth.isAuthenticated || !auth.userId) return { success: false, error: 'DRAFT_ACCOUNT_UNVERIFIED' }
+    const key = 'draft-idempotency:v1:' + await digest([platform, auth.userId, ['title', title.normalize('NFC').trim()]])
+    const previous = (await store.get(key))[key] as RecordState | undefined
+    if (!previous || !['pending', 'unknown', 'confirmed'].includes(previous.state) || !/^[a-f0-9]{64}$/.test(previous.hash))
+      return { success: false, error: 'DRAFT_RECORD_NOT_FOUND' }
+    const safeRecord = { recordKey: key, hash: previous.hash, state: previous.state,
+      postId: normalizeDraftId(previous.postId), updatedAt: previous.updatedAt, platformErrorCode: safePlatformCode(previous.platformErrorCode) }
+    if (!reconciliation) return { success: true, ...safeRecord }
+    const id = normalizeDraftId(reconciliation.draftId)
+    if (reconciliation.confirmedByUser !== true || !id || reconciliation.recordKey !== key ||
+        reconciliation.expectedHash !== previous.hash || !['pending', 'unknown'].includes(previous.state))
+      return { success: false, error: 'DRAFT_RECONCILIATION_REFUSED' }
+    await store.set({ [key]: { hash: previous.hash, state: 'confirmed', postId: id, updatedAt: Date.now() } })
+    return { success: true, state: 'confirmed', postId: id, hash: previous.hash, message: 'DRAFT_RECONCILED: manually confirmed remote draft; no remote write' }
+  })
+}
 // First slice: conservative draft creation gate. A pending record is a durable
 // write-ahead marker: never retry an unknown remote outcome automatically.
 export async function guardDraftCreation(
@@ -63,29 +112,23 @@ export async function guardDraftCreation(
         await persist('unknown').catch(() => {})
         return failure(platform, 'DRAFT_OUTCOME_UNKNOWN: remote result uncertain; reconcile before retrying')
       }
-      if (!result.success || result.draftOnly !== true || typeof result.postId !== 'string' || !/^\d+$/.test(result.postId)) {
+      const safeId = normalizeDraftId(result.postId)
+      if (!result.success || result.draftOnly !== true || !safeId) {
         const platformErrorCode = safePlatformCode(result.platformErrorCode)
         await persist('unknown', undefined, platformErrorCode).catch(() => {})
         return failure(platform, 'DRAFT_OUTCOME_UNKNOWN: no confirmed draft ID; reconcile before retrying', platformErrorCode)
       }
-      await persist('confirmed', result.postId)
+      await persist('confirmed', safeId)
       // No URL, body, account identifiers, token or failure response in ledger.
       if (platform === 'weixin') {
         // The upstream editor URL embeds a session token. Return the safe ID only.
         const { postUrl: _secretBearingUrl, ...safeResult } = result
-        return { ...safeResult, message: 'DRAFT_CREATED: edit via the WeChat draft box using the draft ID' }
+        return { ...safeResult, postId: safeId, message: 'DRAFT_CREATED: edit via the WeChat draft box using the draft ID' }
       }
-      return result
+      return { ...result, postId: safeId }
     } catch {
       return failure(platform, 'DRAFT_GUARD_FAILED: no safe continuation; inspect persisted state before retrying')
     }
   }
-  // All sync requests for this platform share the same service-worker queue.
-  const next = (locks.get(platform) ?? Promise.resolve()).then(run, run)
-  locks.set(platform, next)
-  try {
-    return await next
-  } finally {
-    if (locks.get(platform) === next) locks.delete(platform)
-  }
+  return withPlatformLock(platform, run)
 }

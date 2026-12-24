@@ -39,7 +39,7 @@ describe('actual platform adapters / mocked HTTP transport', () => {
         if (pathname === '/' && method === 'GET') { reads++; return new Response("data: { t: 'synthetic-only', user_name: 'mock-user-weixin', nick_name: 'mock' }") }
         if (pathname === '/cgi-bin/operate_appmsg' && method === 'POST' && searchParams.get('sub') === 'create') {
           expect(new URLSearchParams(String(options?.body)).get('AppMsgId')).toBe('')
-          return Response.json({ appMsgId: newId() })
+          return Response.json({ appMsgId: Number(newId()) })
         }
       }
       if (platform === 'csdn') {

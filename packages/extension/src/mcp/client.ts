@@ -9,6 +9,7 @@ import {
 import { htmlToMarkdown, markdownToHtml } from '@wechatsync/core'
 import { createLogger } from '../lib/logger'
 import { performSync } from '../background/sync-service'
+import { manageDraftRecord } from '../lib/draft-idempotency'
 
 const logger = createLogger('MCPClient')
 
@@ -303,7 +304,7 @@ class McpClient {
             pong: true,
             version: chrome.runtime.getManifest().version,
             tokenValid: Boolean(this.token && message.token === this.token),
-            capabilities: ['platformOverrides', 'raw', 'draftIdempotencyV1'],
+            capabilities: ['platformOverrides', 'raw', 'draftIdempotencyV1', 'draftReconcileV1'],
           },
         }))
         return
@@ -362,6 +363,21 @@ class McpClient {
         if (!platform) throw new Error('Missing platform parameter')
         return await checkPlatformAuth(platform)
       }
+
+      case 'inspectDraftRecord':
+      case 'reconcileDraftRecord': {
+        const platform = params?.platform
+        const title = params?.title
+        if (typeof platform !== 'string' || typeof title !== 'string') throw new Error('Invalid draft record scope')
+        if (method === 'inspectDraftRecord') return await manageDraftRecord(platform, title, () => checkPlatformAuth(platform))
+        const recordKey = params?.recordKey
+        const expectedHash = params?.expectedHash
+        const draftId = params?.draftId
+        if (typeof recordKey !== 'string' || typeof expectedHash !== 'string' || typeof draftId !== 'string' || params?.confirmedByUser !== true)
+          throw new Error('Manual draft reconciliation requires exact record, hash and confirmed ID')
+        return await manageDraftRecord(platform, title, () => checkPlatformAuth(platform), { recordKey, expectedHash, draftId, confirmedByUser: true })
+      }
+
 
       case 'syncArticle': {
         const platforms = params?.platforms as string[]

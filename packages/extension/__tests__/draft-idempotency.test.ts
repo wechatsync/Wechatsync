@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { Article, SyncResult } from '@wechatsync/core'
-import { guardDraftCreation } from '../src/lib/draft-idempotency.ts'
+import { guardDraftCreation, manageDraftRecord } from '../src/lib/draft-idempotency.ts'
 
 const article: Article = { title: 'Test', markdown: 'test', html: '<p>test</p>' }
 const auth = (userId = 'synthetic-account') => async () => ({ isAuthenticated: true, userId })
@@ -92,4 +92,28 @@ describe('draft creation idempotency', () => {
     expect(publish).toHaveBeenCalledTimes(1)
     expect(JSON.stringify(data)).not.toContain('synthetic-secret')
   })
+  it('normalizes a safe numeric receipt but rejects an unsafe numeric receipt', async () => {
+    const { store } = fixture()
+    const numeric = vi.fn(async () => ({ ...result(), postId: 1234567 }) as unknown as SyncResult)
+    expect(await guardDraftCreation('weixin', article, auth(), numeric, store)).toMatchObject({ success: true, postId: '1234567' })
+    expect(await guardDraftCreation('weixin', article, auth(), numeric, store)).toMatchObject({ success: true, postId: '1234567', message: expect.stringContaining('DRAFT_SKIPPED') })
+    expect(numeric).toHaveBeenCalledTimes(1)
+    const unsafe = vi.fn(async () => ({ ...result(), postId: Number.MAX_SAFE_INTEGER + 1 }) as unknown as SyncResult)
+    expect(await guardDraftCreation('weixin', { ...article, title: 'unsafe' }, auth(), unsafe, store)).toMatchObject({ success: false, error: expect.stringContaining('DRAFT_OUTCOME_UNKNOWN') })
+  })
+  it('reconciles a manually verified unknown draft without another create; refuses wrong hash or account', async () => {
+    const { store } = fixture()
+    const publish = vi.fn(async () => { throw Error('lost reply after creation') })
+    await guardDraftCreation('weixin', article, auth(), publish, store)
+    const record = await manageDraftRecord('weixin', article.title, auth(), undefined, store)
+    expect(record).toMatchObject({ success: true, state: 'unknown' })
+    const confirmation = { recordKey: String(record.recordKey), expectedHash: String(record.hash), draftId: '22334455', confirmedByUser: true as const }
+    expect(await manageDraftRecord('weixin', article.title, auth('different'), confirmation, store)).toMatchObject({ success: false })
+    expect(await manageDraftRecord('weixin', article.title, auth(), { ...confirmation, expectedHash: 'wrong' }, store)).toMatchObject({ success: false })
+    expect(await manageDraftRecord('weixin', article.title, auth(), confirmation, store)).toMatchObject({ success: true, state: 'confirmed', postId: '22334455' })
+    expect(await guardDraftCreation('weixin', article, auth(), publish, store)).toMatchObject({ success: true, postId: '22334455', message: expect.stringContaining('DRAFT_SKIPPED') })
+    expect(await manageDraftRecord('weixin', article.title, auth(), { ...confirmation, draftId: '999' }, store)).toMatchObject({ success: false })
+    expect(publish).toHaveBeenCalledTimes(1)
+  })
+
 })
