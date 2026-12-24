@@ -13,6 +13,7 @@ import {
 import { createExtensionRuntime } from '../runtime/extension'
 import { createLogger } from '../lib/logger'
 import { withTimeout } from '../lib/timeout'
+import { guardDraftCreation } from '../lib/draft-idempotency'
 import {
   trackSyncStart,
   trackPlatformSync,
@@ -454,7 +455,7 @@ export async function syncToPlatform(
     }
 
     // 默认只保存草稿，带超时保护
-    return await withTimeout(
+    const publish = () => withTimeout(
       adapter.publish(platformArticle, {
         draftOnly: options?.draftOnly ?? true,
         onImageProgress: onImageProgress
@@ -464,6 +465,13 @@ export async function syncToPlatform(
       PUBLISH_TIMEOUT,
       `发布超时（${PUBLISH_TIMEOUT / 60000}分钟）`
     )
+    // Only Zhihu is enabled in this first slice; other platforms are unchanged.
+    if (platformId === 'zhihu' && (options?.draftOnly ?? true)) {
+      return await guardDraftCreation(platformId, platformArticle,
+        () => withTimeout(adapter.checkAuth(), AUTH_CHECK_TIMEOUT, 'Draft account check timed out'),
+        publish)
+    }
+    return await publish()
   } catch (error) {
     return {
       platform: platformId,
