@@ -90,6 +90,8 @@ yarn build
 - cover: string (可选) - 封面图 URL 或 base64 data URI
 ```
 
+使用支持 `draftIdempotencyV1` 的扩展时，四个受保护的平台会返回已登记的相同草稿 ID，或在结果不明/版本变化时明确拒绝再次创建。请勿自动重试未知结果；详见 [草稿防重复与人工对账](../../docs/draft-idempotency.md)。
+
 ### extract_article
 
 从当前浏览器页面提取文章内容。
