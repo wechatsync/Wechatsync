@@ -303,7 +303,7 @@ class McpClient {
             pong: true,
             version: chrome.runtime.getManifest().version,
             tokenValid: Boolean(this.token && message.token === this.token),
-            capabilities: ['platformOverrides', 'raw'],
+            capabilities: ['platformOverrides', 'raw', 'draftIdempotencyV1'],
           },
         }))
         return
